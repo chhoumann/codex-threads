@@ -1,0 +1,483 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
+use serde_json::Value;
+use walkdir::WalkDir;
+
+use crate::model::{NormalizedMessage, ParsedThread, ThreadSummary};
+
+#[derive(Debug, Clone)]
+pub struct SourceFile {
+    pub path: PathBuf,
+    pub source_kind: &'static str,
+    pub size: u64,
+    pub mtime_secs: i64,
+}
+
+pub fn read_session_index(codex_home: &Path) -> Result<HashMap<String, (String, Option<String>)>> {
+    let index_path = codex_home.join("session_index.jsonl");
+    if !index_path.exists() {
+        return Ok(HashMap::new());
+    }
+
+    let file = File::open(&index_path)
+        .with_context(|| format!("failed to open {}", index_path.display()))?;
+    let reader = BufReader::new(file);
+    let mut titles = HashMap::new();
+
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(&line)
+            .with_context(|| format!("failed to parse {}", index_path.display()))?;
+        if let Some(id) = value.get("id").and_then(Value::as_str) {
+            let title = value
+                .get("thread_name")
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_string();
+            let updated_at = value
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            titles.insert(id.to_string(), (title, updated_at));
+        }
+    }
+
+    Ok(titles)
+}
+
+pub fn scan_source_files(codex_home: &Path) -> Result<Vec<SourceFile>> {
+    let mut files = Vec::new();
+    scan_root(&codex_home.join("sessions"), "live", &mut files)?;
+    scan_root(
+        &codex_home.join("archived_sessions"),
+        "archived",
+        &mut files,
+    )?;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+fn scan_root(root: &Path, source_kind: &'static str, files: &mut Vec<SourceFile>) -> Result<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+
+    for entry in WalkDir::new(root)
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_file())
+    {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        let modified = metadata.modified()?;
+        let mtime_secs = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or_default();
+        files.push(SourceFile {
+            path: path.to_path_buf(),
+            source_kind,
+            size: metadata.len(),
+            mtime_secs,
+        });
+    }
+
+    Ok(())
+}
+
+pub fn parse_thread_file(
+    path: &Path,
+    source_kind: &str,
+    title_override: Option<&(String, Option<String>)>,
+) -> Result<ParsedThread> {
+    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut thread_id = None;
+    let mut session_timestamp = None;
+    let mut cwd = None;
+    let mut originator = None;
+    let mut source = None;
+    let mut cli_version = None;
+    let mut last_timestamp = None;
+    let mut first_user_text = None;
+    let mut messages = Vec::new();
+
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(&line)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        let record_type = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let timestamp = value
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        if let Some(ts) = &timestamp {
+            last_timestamp = Some(ts.clone());
+        }
+
+        match record_type {
+            "session_meta" => {
+                let payload = value.get("payload").and_then(Value::as_object);
+                if let Some(payload) = payload {
+                    thread_id = payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or(thread_id);
+                    session_timestamp = payload
+                        .get("timestamp")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or(session_timestamp);
+                    cwd = payload
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or(cwd);
+                    originator = payload
+                        .get("originator")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or(originator);
+                    source = payload
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or(source);
+                    cli_version = payload
+                        .get("cli_version")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .or(cli_version);
+                }
+            }
+            "response_item" => {
+                if let Some((role, text)) = parse_message_record(&value) {
+                    if role == "user" && first_user_text.is_none() {
+                        first_user_text = Some(text.clone());
+                    }
+                    let inferred_thread_id = infer_thread_id_from_path(path);
+                    let current_thread_id = thread_id
+                        .as_deref()
+                        .or(inferred_thread_id.as_deref())
+                        .ok_or_else(|| anyhow!("missing thread id in {}", path.display()))?;
+                    let ordinal = messages.len() + 1;
+                    messages.push(NormalizedMessage {
+                        message_id: format!("{current_thread_id}:m{ordinal}"),
+                        thread_id: current_thread_id.to_string(),
+                        ordinal,
+                        role: role.to_string(),
+                        timestamp: timestamp.clone(),
+                        preview: preview_text(&text),
+                        text,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let thread_id = thread_id
+        .or_else(|| infer_thread_id_from_path(path))
+        .ok_or_else(|| anyhow!("failed to infer thread id from {}", path.display()))?;
+
+    let (title, updated_at) = match title_override {
+        Some((title, updated_at)) => (title.clone(), updated_at.clone()),
+        None => (
+            infer_title(first_user_text.as_deref()).unwrap_or_else(|| thread_id.clone()),
+            last_timestamp.clone(),
+        ),
+    };
+
+    Ok(ParsedThread {
+        thread_id,
+        title,
+        updated_at: updated_at.or(last_timestamp),
+        source_kind: source_kind.to_string(),
+        path: path.display().to_string(),
+        cwd,
+        messages,
+        session_timestamp,
+        originator,
+        source,
+        cli_version,
+    })
+}
+
+fn parse_message_record(value: &Value) -> Option<(&str, String)> {
+    let payload = value.get("payload")?.as_object()?;
+    if payload.get("type")?.as_str()? != "message" {
+        return None;
+    }
+
+    let role = payload.get("role")?.as_str()?;
+    if role != "user" && role != "assistant" {
+        return None;
+    }
+
+    let content = payload.get("content")?.as_array()?;
+    let mut parts = Vec::new();
+    for item in content {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        let text = match item_type {
+            "input_text" | "output_text" | "text" => item.get("text").and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(text) = text {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        let cleaned = clean_message_text(&parts.join("\n\n"));
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some((role, cleaned))
+        }
+    }
+}
+
+fn clean_message_text(text: &str) -> String {
+    let mut lines = Vec::new();
+    let mut skip_until: Option<&str> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end();
+        let trimmed = line.trim();
+
+        if skip_until.is_none() && trimmed.starts_with("# AGENTS.md instructions for ") {
+            continue;
+        }
+
+        if let Some(end_tag) = skip_until {
+            if trimmed == end_tag {
+                skip_until = None;
+            }
+            continue;
+        }
+
+        match trimmed {
+            "<INSTRUCTIONS>" => {
+                skip_until = Some("</INSTRUCTIONS>");
+                continue;
+            }
+            "<environment_context>" => {
+                skip_until = Some("</environment_context>");
+                continue;
+            }
+            "<skill>" => {
+                skip_until = Some("</skill>");
+                continue;
+            }
+            _ => {}
+        }
+
+        lines.push(line.to_string());
+    }
+
+    let mut cleaned = lines.join("\n");
+    if let Some((_, suffix)) = cleaned.split_once("## My request for Codex:") {
+        cleaned = suffix.trim().to_string();
+    }
+    collapse_blank_lines(&cleaned).trim().to_string()
+}
+
+fn collapse_blank_lines(text: &str) -> String {
+    let mut out = String::new();
+    let mut previous_blank = false;
+
+    for line in text.lines() {
+        let is_blank = line.trim().is_empty();
+        if is_blank {
+            if previous_blank {
+                continue;
+            }
+            previous_blank = true;
+            out.push('\n');
+            continue;
+        }
+
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(line.trim_end());
+        previous_blank = false;
+    }
+
+    out
+}
+
+pub fn infer_thread_id_from_path(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let parts = stem.split('-').collect::<Vec<_>>();
+    if parts.len() < 5 {
+        return None;
+    }
+    Some(parts[parts.len() - 5..].join("-"))
+}
+
+pub fn preview_text(text: &str) -> String {
+    let single_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    truncate(single_line, 120)
+}
+
+fn infer_title(text: Option<&str>) -> Option<String> {
+    let text = text?;
+    let mut in_environment_block = false;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("<environment_context>") {
+            in_environment_block = true;
+            continue;
+        }
+        if line.starts_with("</environment_context>") {
+            in_environment_block = false;
+            continue;
+        }
+        if in_environment_block
+            || line.starts_with("# Context from my IDE setup:")
+            || line.starts_with("## Active file:")
+            || line.starts_with("## Open tabs:")
+        {
+            continue;
+        }
+        return Some(truncate(line, 80));
+    }
+    None
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut truncated = text
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>();
+    truncated.push('…');
+    truncated
+}
+
+pub fn summarize_thread(parsed: &ParsedThread) -> ThreadSummary {
+    let user_message_count = parsed
+        .messages
+        .iter()
+        .filter(|msg| msg.role == "user")
+        .count();
+    let assistant_message_count = parsed
+        .messages
+        .iter()
+        .filter(|msg| msg.role == "assistant")
+        .count();
+
+    ThreadSummary {
+        thread_id: parsed.thread_id.clone(),
+        title: parsed.title.clone(),
+        updated_at: parsed.updated_at.clone(),
+        source_kind: parsed.source_kind.clone(),
+        path: parsed.path.clone(),
+        cwd: parsed.cwd.clone(),
+        message_count: parsed.messages.len(),
+        user_message_count,
+        assistant_message_count,
+    }
+}
+
+pub fn load_raw_records(path: &Path) -> Result<Vec<Value>> {
+    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let reader = BufReader::new(file);
+    reader
+        .lines()
+        .map(|line| -> Result<Value> {
+            let line = line?;
+            let value: Value = serde_json::from_str(&line)
+                .with_context(|| format!("failed to parse {}", path.display()))?;
+            Ok(value)
+        })
+        .collect()
+}
+
+pub fn locate_thread_file(
+    codex_home: &Path,
+    thread_id: &str,
+) -> Result<Option<(PathBuf, &'static str)>> {
+    for (root, source_kind) in [
+        (codex_home.join("sessions"), "live"),
+        (codex_home.join("archived_sessions"), "archived"),
+    ] {
+        if !root.exists() {
+            continue;
+        }
+        for entry in WalkDir::new(&root)
+            .into_iter()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_type().is_file())
+        {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let matches = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.contains(thread_id))
+                .unwrap_or(false);
+            if matches {
+                return Ok(Some((path.to_path_buf(), source_kind)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clean_message_text, infer_title, preview_text};
+
+    #[test]
+    fn preview_uses_first_non_empty_line() {
+        let preview = preview_text("\n\nhello\nworld");
+        assert_eq!(preview, "hello");
+    }
+
+    #[test]
+    fn title_skips_environment_context() {
+        let input = "<environment_context>\nfoo\n</environment_context>\n\nBuild a CLI";
+        let title = infer_title(Some(input));
+        assert_eq!(title.as_deref(), Some("Build a CLI"));
+    }
+
+    #[test]
+    fn clean_message_text_strips_scaffolding() {
+        let input = "# AGENTS.md instructions for /tmp/x\n<INSTRUCTIONS>\nignore\n</INSTRUCTIONS>\n<environment_context>\nignore\n</environment_context>\n\n## My request for Codex:\nBuild a CLI";
+        assert_eq!(clean_message_text(input), "Build a CLI");
+    }
+}
