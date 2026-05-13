@@ -129,6 +129,27 @@ impl ThreadIndex {
         file_mtime_secs: i64,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
+        let existing_thread_id_for_path = tx
+            .query_row(
+                "SELECT thread_id FROM threads WHERE path = ?1",
+                params![parsed.path],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+
+        if let Some(existing_thread_id) = existing_thread_id_for_path {
+            if existing_thread_id != parsed.thread_id {
+                tx.execute(
+                    "DELETE FROM messages_fts WHERE thread_id = ?1",
+                    params![existing_thread_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM threads WHERE thread_id = ?1",
+                    params![existing_thread_id],
+                )?;
+            }
+        }
+
         let user_message_count = parsed
             .messages
             .iter()
@@ -206,22 +227,36 @@ impl ThreadIndex {
             )?;
 
             for message in &parsed.messages {
-                insert_message.execute(params![
-                    message.message_id,
-                    message.thread_id,
-                    message.ordinal as i64,
-                    message.role,
-                    message.timestamp,
-                    message.text,
-                    message.preview,
-                ])?;
-                insert_message_fts.execute(params![
-                    message.message_id,
-                    message.thread_id,
-                    message.role,
-                    parsed.title,
-                    message.text,
-                ])?;
+                insert_message
+                    .execute(params![
+                        message.message_id,
+                        message.thread_id,
+                        message.ordinal as i64,
+                        message.role,
+                        message.timestamp,
+                        message.text,
+                        message.preview,
+                    ])
+                    .with_context(|| {
+                        format!(
+                            "failed to index message {} from {}",
+                            message.message_id, parsed.path
+                        )
+                    })?;
+                insert_message_fts
+                    .execute(params![
+                        message.message_id,
+                        message.thread_id,
+                        message.role,
+                        parsed.title,
+                        message.text,
+                    ])
+                    .with_context(|| {
+                        format!(
+                            "failed to index message FTS row {} from {}",
+                            message.message_id, parsed.path
+                        )
+                    })?;
             }
         }
 
@@ -571,7 +606,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::build_match_query;
+    use tempfile::tempdir;
+
+    use super::{ThreadIndex, build_match_query};
+    use crate::model::{NormalizedMessage, ParsedThread};
 
     #[test]
     fn builds_match_query_from_words() {
@@ -579,5 +617,62 @@ mod tests {
             build_match_query("build a CLI"),
             Some("\"build\" AND \"a\" AND \"cli\"".to_string())
         );
+    }
+
+    #[test]
+    fn upsert_replaces_thread_indexed_at_same_path() {
+        let tempdir = tempdir().unwrap();
+        let db_path = tempdir.path().join("index.sqlite");
+        let mut index = ThreadIndex::open(&db_path).unwrap();
+        let path = "/tmp/rollout-2026-05-11T17-57-40-child.jsonl";
+
+        index
+            .upsert_thread(&parsed_thread("old-thread", path), 10, 1)
+            .unwrap();
+        index
+            .upsert_thread(&parsed_thread("new-thread", path), 20, 2)
+            .unwrap();
+
+        assert_eq!(index.counts().unwrap(), (1, 1));
+        let message_id = index
+            .conn
+            .query_row("SELECT message_id FROM messages", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap();
+        assert_eq!(message_id, "new-thread:m1");
+        let old_fts_count = index
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages_fts WHERE thread_id = 'old-thread'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(old_fts_count, 0);
+    }
+
+    fn parsed_thread(thread_id: &str, path: &str) -> ParsedThread {
+        ParsedThread {
+            thread_id: thread_id.to_string(),
+            title: "title".to_string(),
+            updated_at: None,
+            source_kind: "live".to_string(),
+            path: path.to_string(),
+            cwd: None,
+            messages: vec![NormalizedMessage {
+                message_id: format!("{thread_id}:m1"),
+                thread_id: thread_id.to_string(),
+                ordinal: 1,
+                role: "user".to_string(),
+                timestamp: None,
+                text: "hello".to_string(),
+                preview: "hello".to_string(),
+            }],
+            session_timestamp: None,
+            originator: None,
+            source: None,
+            cli_version: None,
+        }
     }
 }

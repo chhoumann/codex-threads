@@ -102,7 +102,7 @@ pub fn parse_thread_file(
 ) -> Result<ParsedThread> {
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let reader = BufReader::new(file);
-    let mut thread_id = None;
+    let mut thread_id = infer_thread_id_from_path(path);
     let mut session_timestamp = None;
     let mut cwd = None;
     let mut originator = None;
@@ -135,36 +135,43 @@ pub fn parse_thread_file(
             "session_meta" => {
                 let payload = value.get("payload").and_then(Value::as_object);
                 if let Some(payload) = payload {
-                    thread_id = payload
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .or(thread_id);
-                    session_timestamp = payload
-                        .get("timestamp")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .or(session_timestamp);
-                    cwd = payload
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .or(cwd);
-                    originator = payload
-                        .get("originator")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .or(originator);
-                    source = payload
-                        .get("source")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .or(source);
-                    cli_version = payload
-                        .get("cli_version")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .or(cli_version);
+                    let payload_thread_id = payload.get("id").and_then(Value::as_str);
+                    if thread_id.is_none() {
+                        thread_id = payload_thread_id.map(ToOwned::to_owned);
+                    }
+                    if payload_thread_id != thread_id.as_deref() {
+                        continue;
+                    }
+                    if session_timestamp.is_none() {
+                        session_timestamp = payload
+                            .get("timestamp")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                    }
+                    if cwd.is_none() {
+                        cwd = payload
+                            .get("cwd")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                    }
+                    if originator.is_none() {
+                        originator = payload
+                            .get("originator")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                    }
+                    if source.is_none() {
+                        source = payload
+                            .get("source")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                    }
+                    if cli_version.is_none() {
+                        cli_version = payload
+                            .get("cli_version")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                    }
                 }
             }
             "response_item" => {
@@ -172,10 +179,8 @@ pub fn parse_thread_file(
                     if role == "user" && first_user_text.is_none() {
                         first_user_text = Some(text.clone());
                     }
-                    let inferred_thread_id = infer_thread_id_from_path(path);
                     let current_thread_id = thread_id
                         .as_deref()
-                        .or(inferred_thread_id.as_deref())
                         .ok_or_else(|| anyhow!("missing thread id in {}", path.display()))?;
                     let ordinal = messages.len() + 1;
                     messages.push(NormalizedMessage {
@@ -460,7 +465,9 @@ pub fn locate_thread_file(
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_message_text, infer_title, preview_text};
+    use tempfile::tempdir;
+
+    use super::{clean_message_text, infer_title, parse_thread_file, preview_text};
 
     #[test]
     fn preview_uses_first_non_empty_line() {
@@ -479,5 +486,29 @@ mod tests {
     fn clean_message_text_strips_scaffolding() {
         let input = "# AGENTS.md instructions for /tmp/x\n<INSTRUCTIONS>\nignore\n</INSTRUCTIONS>\n<environment_context>\nignore\n</environment_context>\n\n## My request for Codex:\nBuild a CLI";
         assert_eq!(clean_message_text(input), "Build a CLI");
+    }
+
+    #[test]
+    fn parse_thread_file_uses_path_thread_id_as_canonical_thread() {
+        let tempdir = tempdir().unwrap();
+        let child_id = "019e17c2-26fc-7991-b6f4-a74322c7d4e0";
+        let parent_id = "019e177b-9eea-7c90-900f-64be49852db6";
+        let path = tempdir
+            .path()
+            .join(format!("rollout-2026-05-11T17-57-40-{child_id}.jsonl"));
+        let contents = format!(
+            r#"{{"timestamp":"2026-05-11T15:57:40.554Z","type":"session_meta","payload":{{"id":"{parent_id}","timestamp":"2026-05-11T14:40:38.123Z","cwd":"/parent"}}}}
+{{"timestamp":"2026-05-11T15:57:40.554Z","type":"session_meta","payload":{{"id":"{child_id}","timestamp":"2026-05-11T15:57:40.476Z","cwd":"/child"}}}}
+{{"timestamp":"2026-05-11T15:57:40.555Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"hello"}}]}}}}
+"#,
+        );
+        std::fs::write(&path, contents).unwrap();
+
+        let parsed = parse_thread_file(&path, "live", None).unwrap();
+
+        assert_eq!(parsed.thread_id, child_id);
+        assert_eq!(parsed.cwd.as_deref(), Some("/child"));
+        assert_eq!(parsed.messages[0].thread_id, child_id);
+        assert_eq!(parsed.messages[0].message_id, format!("{child_id}:m1"));
     }
 }
