@@ -12,6 +12,7 @@ use crate::model::{NormalizedMessage, ParsedThread, ThreadSummary};
 #[derive(Debug, Clone)]
 pub struct SourceFile {
     pub path: PathBuf,
+    pub provider: &'static str,
     pub source_kind: &'static str,
     pub size: u64,
     pub mtime_secs: i64,
@@ -86,6 +87,7 @@ fn scan_root(root: &Path, source_kind: &'static str, files: &mut Vec<SourceFile>
             .unwrap_or_default();
         files.push(SourceFile {
             path: path.to_path_buf(),
+            provider: "codex",
             source_kind,
             size: metadata.len(),
             mtime_secs,
@@ -212,6 +214,7 @@ pub fn parse_thread_file(
 
     Ok(ParsedThread {
         thread_id,
+        provider: "codex".to_string(),
         title,
         updated_at: updated_at.or(last_timestamp),
         source_kind: source_kind.to_string(),
@@ -405,6 +408,7 @@ pub fn summarize_thread(parsed: &ParsedThread) -> ThreadSummary {
 
     ThreadSummary {
         thread_id: parsed.thread_id.clone(),
+        provider: parsed.provider.clone(),
         title: parsed.title.clone(),
         updated_at: parsed.updated_at.clone(),
         source_kind: parsed.source_kind.clone(),

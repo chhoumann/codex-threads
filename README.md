@@ -1,6 +1,6 @@
 # codex-threads
 
-`codex-threads` builds a local searchable index of Codex session archives under `~/.codex`, then exposes thread, message, event, and raw-session commands that future Codex threads can run from any repo.
+`codex-threads` builds a local searchable index of Codex session archives under `~/.codex` and Claude Code project transcripts under `~/.claude`, then exposes thread, message, event, and raw-session commands that future agent threads can run from any repo.
 
 ## Install
 
@@ -15,6 +15,7 @@ That installs `codex-threads` into `~/.local/bin`.
 ```bash
 codex-threads --json doctor
 codex-threads --json sync
+codex-threads --json --source claude sync
 ```
 
 ## Command surface
@@ -23,7 +24,10 @@ codex-threads --json sync
 codex-threads --json doctor
 codex-threads --json sync
 codex-threads --json sync --rebuild
+codex-threads --json --source codex sync
+codex-threads --json --source claude sync
 codex-threads --json threads list --limit 20
+codex-threads --json --source claude threads list --limit 20
 codex-threads --json threads resolve "tweet idea"
 codex-threads --json threads read <thread-id>
 codex-threads --json messages search "build a CLI" --limit 20
@@ -91,5 +95,9 @@ Examples:
 ## Notes
 
 - This CLI is offline-only. It reads local session archives and does not require auth.
+- By default, commands use `--source all`, which includes both Codex and Claude Code when those homes exist. Use `--source codex` or `--source claude` to narrow sync, list, resolve, read, search, context, events, and raw-session commands.
+- The default homes are `~/.codex` and `~/.claude`. Override them with `--codex-home <PATH>` and `--claude-home <PATH>`.
+- Claude Code thread IDs are indexed as `claude:<session-id>` to avoid collisions with Codex IDs. Commands that read or resolve threads also accept the bare Claude session UUID when `--source claude` or `--source all` is active.
 - `threads read` returns a cleaned message view based on user and assistant messages.
+- Claude Code cleaned reads skip tool calls, tool results, thinking blocks, slash-command scaffolding, local shell wrapper messages, hook/system records, and message-less probe sessions.
 - `events read` and `raw session` expose the original JSONL records for deeper inspection.

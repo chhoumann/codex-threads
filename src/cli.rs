@@ -1,10 +1,35 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SourceSelection {
+    All,
+    Codex,
+    Claude,
+}
+
+impl SourceSelection {
+    pub fn provider_filter(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Codex => Some("codex"),
+            Self::Claude => Some("claude"),
+        }
+    }
+
+    pub fn providers(self) -> &'static [&'static str] {
+        match self {
+            Self::All => &["codex", "claude"],
+            Self::Codex => &["codex"],
+            Self::Claude => &["claude"],
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "codex-threads")]
-#[command(about = "Search and read local Codex thread archives")]
+#[command(about = "Search and read local Codex and Claude Code thread archives")]
 pub struct Cli {
     #[arg(long, global = true, help = "Emit machine-readable JSON")]
     pub json: bool,
@@ -16,6 +41,23 @@ pub struct Cli {
         help = "Override the Codex home directory"
     )]
     pub codex_home: Option<PathBuf>,
+
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Override the Claude home directory"
+    )]
+    pub claude_home: Option<PathBuf>,
+
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value_t = SourceSelection::All,
+        help = "Thread source to read or sync"
+    )]
+    pub source: SourceSelection,
 
     #[command(subcommand)]
     pub command: Command,

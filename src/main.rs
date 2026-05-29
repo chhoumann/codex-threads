@@ -1,4 +1,5 @@
 mod app;
+mod claude;
 mod cli;
 mod index;
 mod model;

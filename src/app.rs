@@ -4,8 +4,13 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::Serialize;
 
+use crate::claude::{
+    locate_claude_thread_file, parse_claude_thread_file, read_claude_session_index,
+    scan_claude_source_files,
+};
 use crate::cli::{
-    Cli, Command, EventsSubcommand, MessagesSubcommand, RawSubcommand, ThreadsSubcommand,
+    Cli, Command, EventsSubcommand, MessagesSubcommand, RawSubcommand, SourceSelection,
+    ThreadsSubcommand,
 };
 use crate::index::ThreadIndex;
 use crate::model::{
@@ -19,7 +24,9 @@ use crate::session::{
 
 pub struct AppPaths {
     pub codex_home: PathBuf,
+    pub claude_home: PathBuf,
     pub index_path: PathBuf,
+    pub source: SourceSelection,
 }
 
 #[derive(Debug)]
@@ -44,19 +51,19 @@ impl From<anyhow::Error> for CliError {
 }
 
 pub fn run(cli: Cli) -> Result<(), CliError> {
-    let paths = app_paths(cli.codex_home.as_deref())?;
+    let paths = app_paths(&cli)?;
     match &cli.command {
         Command::Doctor => print_output(&cli, &doctor(&paths)?, Some(render_doctor(&paths)?)),
         Command::Sync(args) => print_output(&cli, &sync(&paths, args.rebuild)?, None),
         Command::Threads(command) => match &command.command {
             ThreadsSubcommand::List(args) => {
                 let index = open_index(&paths)?;
-                let threads = index.list_threads(args.limit)?;
+                let threads = index.list_threads(paths.source.provider_filter(), args.limit)?;
                 print_output(&cli, &threads, Some(render_threads_list(&threads)))
             }
             ThreadsSubcommand::Resolve(args) => {
                 let index = open_index(&paths)?;
-                let report = index.resolve_threads(&args.query, args.limit)?;
+                let report = resolve_thread_report(&index, paths.source, &args.query, args.limit)?;
                 print_output(&cli, &report, Some(render_resolve(&report)))
             }
             ThreadsSubcommand::Read(args) => {
@@ -67,13 +74,22 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
         Command::Messages(command) => match &command.command {
             MessagesSubcommand::Search(args) => {
                 let index = open_index(&paths)?;
-                let report = index.search_messages(&args.query, args.limit)?;
+                let report = index.search_messages(
+                    paths.source.provider_filter(),
+                    &args.query,
+                    args.limit,
+                )?;
                 print_output(&cli, &report, Some(render_search(&report)))
             }
             MessagesSubcommand::Context(args) => {
                 let index = open_index(&paths)?;
                 let report = index
-                    .message_context(&args.message_id, args.before, args.after)?
+                    .message_context(
+                        paths.source.provider_filter(),
+                        &args.message_id,
+                        args.before,
+                        args.after,
+                    )?
                     .ok_or_else(|| {
                         CliError::new(
                             "not_found",
@@ -98,25 +114,36 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
     }
 }
 
-fn app_paths(codex_home_override: Option<&Path>) -> Result<AppPaths, CliError> {
+fn app_paths(cli: &Cli) -> Result<AppPaths, CliError> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| CliError::new("missing_home", "HOME is not set"))?;
-    let codex_home = codex_home_override
+    let codex_home = cli
+        .codex_home
+        .as_deref()
         .map(ToOwned::to_owned)
         .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
         .unwrap_or_else(|| home.join(".codex"));
+    let claude_home = cli
+        .claude_home
+        .as_deref()
+        .map(ToOwned::to_owned)
+        .or_else(|| std::env::var_os("CLAUDE_HOME").map(PathBuf::from))
+        .unwrap_or_else(|| home.join(".claude"));
     let cli_home = home.join(".codex-threads");
     let index_path = cli_home.join("index.sqlite");
     Ok(AppPaths {
         codex_home,
+        claude_home,
         index_path,
+        source: cli.source,
     })
 }
 
 fn doctor(paths: &AppPaths) -> Result<DoctorReport> {
     let index = ThreadIndex::open(&paths.index_path)?;
-    let (thread_count, message_count) = index.counts()?;
+    let (thread_count, message_count) =
+        index.counts_for_provider(paths.source.provider_filter())?;
     let last_sync = index.get_metadata("last_sync")?;
     let sources = vec![
         SourceStatus {
@@ -142,13 +169,20 @@ fn doctor(paths: &AppPaths) -> Result<DoctorReport> {
                 .to_string(),
             exists: paths.codex_home.join("session_index.jsonl").exists(),
         },
+        SourceStatus {
+            name: "claude_projects".to_string(),
+            path: paths.claude_home.join("projects").display().to_string(),
+            exists: paths.claude_home.join("projects").exists(),
+        },
     ];
 
     Ok(DoctorReport {
         ok: true,
         version: env!("CARGO_PKG_VERSION").to_string(),
         mode: "offline".to_string(),
+        source: format!("{:?}", paths.source).to_lowercase(),
         codex_home: paths.codex_home.display().to_string(),
+        claude_home: paths.claude_home.display().to_string(),
         auth: AuthStatus {
             required: false,
             source: "not_required".to_string(),
@@ -171,8 +205,16 @@ fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
     }
 
     let title_map = read_session_index(&paths.codex_home)?;
-    let source_files = scan_source_files(&paths.codex_home)?;
-    let indexed_files = index.indexed_files()?;
+    let claude_title_map = read_claude_session_index(&paths.claude_home)?;
+    let mut source_files = Vec::new();
+    if paths.source.providers().contains(&"codex") {
+        source_files.extend(scan_source_files(&paths.codex_home)?);
+    }
+    if paths.source.providers().contains(&"claude") {
+        source_files.extend(scan_claude_source_files(&paths.claude_home)?);
+    }
+    source_files.sort_by(|a, b| a.path.cmp(&b.path));
+    let indexed_files = index.indexed_files_for_providers(paths.source.providers())?;
     let mut indexed_threads = 0;
     let mut indexed_messages = 0;
     let mut updated_threads = 0;
@@ -181,7 +223,6 @@ fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
 
     for source_file in &source_files {
         let path_str = source_file.path.display().to_string();
-        live_paths.insert(path_str.clone());
 
         let should_skip = indexed_files
             .get(&path_str)
@@ -190,22 +231,37 @@ fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
             })
             .unwrap_or(false);
         if should_skip {
+            live_paths.insert(path_str.clone());
             skipped_threads += 1;
             continue;
         }
 
-        let parsed = parse_thread_file(
-            &source_file.path,
-            source_file.source_kind,
-            infer_title_override(&title_map, &source_file.path),
-        )?;
+        let parsed = match source_file.provider {
+            "codex" => parse_thread_file(
+                &source_file.path,
+                source_file.source_kind,
+                infer_title_override(&title_map, &source_file.path),
+            )?,
+            "claude" => parse_claude_thread_file(
+                &source_file.path,
+                infer_claude_title_override(&claude_title_map, &source_file.path),
+            )?,
+            provider => {
+                return Err(anyhow::anyhow!("unsupported source provider: {provider}").into());
+            }
+        };
+        if parsed.messages.is_empty() {
+            skipped_threads += 1;
+            continue;
+        }
+        live_paths.insert(path_str.clone());
         indexed_messages += parsed.messages.len();
         index.upsert_thread(&parsed, source_file.size, source_file.mtime_secs)?;
         indexed_threads += 1;
         updated_threads += 1;
     }
 
-    let removed_threads = index.remove_missing_paths(&live_paths)?;
+    let removed_threads = index.remove_missing_paths(&live_paths, paths.source.providers())?;
     let last_sync = iso_timestamp();
     index.set_metadata("last_sync", &last_sync)?;
 
@@ -232,20 +288,43 @@ fn infer_title_override<'a>(
     title_map.get(thread_id.as_str())
 }
 
+fn infer_claude_title_override<'a>(
+    title_map: &'a std::collections::HashMap<String, crate::claude::ClaudeSessionIndexEntry>,
+    path: &Path,
+) -> Option<&'a crate::claude::ClaudeSessionIndexEntry> {
+    let session_id = path.file_stem()?.to_str()?;
+    title_map.get(session_id)
+}
+
+fn resolve_thread_report(
+    index: &ThreadIndex,
+    source: SourceSelection,
+    query: &str,
+    limit: usize,
+) -> Result<ResolveReport> {
+    for candidate in thread_id_candidates(source, query) {
+        if let Some(summary) = index.get_thread(source.provider_filter(), &candidate)? {
+            return Ok(ResolveReport {
+                query: query.to_string(),
+                resolved: true,
+                resolved_thread_id: Some(summary.thread_id.clone()),
+                matches: vec![summary],
+            });
+        }
+    }
+    index.resolve_threads(source.provider_filter(), query, limit)
+}
+
 fn read_thread_report(paths: &AppPaths, thread_id: &str) -> Result<ThreadReadReport, CliError> {
     let index = ThreadIndex::open(&paths.index_path)?;
-    if let Some(report) = index.read_thread(thread_id)? {
-        return Ok(report);
+    for candidate in thread_id_candidates(paths.source, thread_id) {
+        if let Some(report) = index.read_thread(paths.source.provider_filter(), &candidate)? {
+            return Ok(report);
+        }
     }
 
-    let Some((path, source_kind)) = locate_thread_file(&paths.codex_home, thread_id)? else {
-        return Err(CliError::new(
-            "not_found",
-            format!("thread not found: {thread_id}"),
-        ));
-    };
-    let title_map = read_session_index(&paths.codex_home)?;
-    let parsed = parse_thread_file(&path, source_kind, title_map.get(thread_id))?;
+    let parsed = locate_and_parse_thread(paths, thread_id)?
+        .ok_or_else(|| CliError::new("not_found", format!("thread not found: {thread_id}")))?;
     Ok(ThreadReadReport {
         thread: summarize_thread(&parsed),
         messages: parsed.messages,
@@ -286,18 +365,69 @@ fn raw_session_report(
     })
 }
 
+fn locate_and_parse_thread(
+    paths: &AppPaths,
+    thread_id: &str,
+) -> Result<Option<crate::model::ParsedThread>> {
+    if paths.source.providers().contains(&"codex")
+        && let Some((path, source_kind)) = locate_thread_file(&paths.codex_home, thread_id)?
+    {
+        let title_map = read_session_index(&paths.codex_home)?;
+        let canonical_id = infer_thread_id_from_path(&path);
+        let parsed = parse_thread_file(
+            &path,
+            source_kind,
+            canonical_id.as_deref().and_then(|id| title_map.get(id)),
+        )?;
+        return Ok(Some(parsed));
+    }
+
+    if paths.source.providers().contains(&"claude")
+        && let Some(path) = locate_claude_thread_file(&paths.claude_home, thread_id)?
+    {
+        let title_map = read_claude_session_index(&paths.claude_home)?;
+        let parsed =
+            parse_claude_thread_file(&path, infer_claude_title_override(&title_map, &path))?;
+        return Ok(Some(parsed));
+    }
+
+    Ok(None)
+}
+
 fn thread_path(paths: &AppPaths, thread_id: &str) -> Result<PathBuf, CliError> {
     let index = ThreadIndex::open(&paths.index_path)?;
-    if let Some(thread) = index.get_thread(thread_id)? {
-        return Ok(PathBuf::from(thread.path));
+    for candidate in thread_id_candidates(paths.source, thread_id) {
+        if let Some(thread) = index.get_thread(paths.source.provider_filter(), &candidate)? {
+            return Ok(PathBuf::from(thread.path));
+        }
     }
-    let Some((path, _)) = locate_thread_file(&paths.codex_home, thread_id)? else {
-        return Err(CliError::new(
-            "not_found",
-            format!("thread not found: {thread_id}"),
-        ));
-    };
-    Ok(path)
+    locate_thread_path(paths, thread_id)?
+        .ok_or_else(|| CliError::new("not_found", format!("thread not found: {thread_id}")))
+}
+
+fn locate_thread_path(paths: &AppPaths, thread_id: &str) -> Result<Option<PathBuf>> {
+    if paths.source.providers().contains(&"codex")
+        && let Some((path, _)) = locate_thread_file(&paths.codex_home, thread_id)?
+    {
+        return Ok(Some(path));
+    }
+    if paths.source.providers().contains(&"claude")
+        && let Some(path) = locate_claude_thread_file(&paths.claude_home, thread_id)?
+    {
+        return Ok(Some(path));
+    }
+    Ok(None)
+}
+
+fn thread_id_candidates(source: SourceSelection, thread_id: &str) -> Vec<String> {
+    if thread_id.contains(':') {
+        return vec![thread_id.to_string()];
+    }
+    let mut candidates = vec![thread_id.to_string()];
+    if source.providers().contains(&"claude") {
+        candidates.push(format!("claude:{thread_id}"));
+    }
+    candidates
 }
 
 fn open_index(paths: &AppPaths) -> Result<ThreadIndex, CliError> {
@@ -345,10 +475,12 @@ pub fn print_error(json: bool, error: CliError) {
 fn render_doctor(paths: &AppPaths) -> Result<String> {
     let report = doctor(paths)?;
     Ok(format!(
-        "codex-threads {}\nmode: {}\ncodex home: {}\nindex: {} ({}, {} messages)\nlast sync: {}",
+        "codex-threads {}\nmode: {}\nsource: {}\ncodex home: {}\nclaude home: {}\nindex: {} ({}, {} messages)\nlast sync: {}",
         report.version,
         report.mode,
+        report.source,
         report.codex_home,
+        report.claude_home,
         report.index.path,
         report.index.thread_count,
         report.index.message_count,
@@ -367,8 +499,9 @@ fn render_threads_list(threads: &[crate::model::ThreadSummary]) -> String {
         .iter()
         .map(|thread| {
             format!(
-                "{}  {}  {}",
+                "{}  {}  {}  {}",
                 thread.thread_id,
+                thread.provider,
                 thread.updated_at.as_deref().unwrap_or("unknown"),
                 thread.title
             )
@@ -386,8 +519,9 @@ fn render_resolve(report: &ResolveReport) -> String {
         .iter()
         .map(|thread| {
             format!(
-                "{}  {}  {}",
+                "{}  {}  {}  {}",
                 thread.thread_id,
+                thread.provider,
                 thread.updated_at.as_deref().unwrap_or("unknown"),
                 thread.title
             )
@@ -398,8 +532,8 @@ fn render_resolve(report: &ResolveReport) -> String {
 
 fn render_thread(report: &ThreadReadReport) -> String {
     let mut lines = vec![format!(
-        "{}  {}",
-        report.thread.thread_id, report.thread.title
+        "{}  {}  {}",
+        report.thread.thread_id, report.thread.provider, report.thread.title
     )];
     for message in &report.messages {
         lines.push(format!("\n[{}] {}", message.role, message.preview));
@@ -427,8 +561,8 @@ fn render_search(report: &MessageSearchReport) -> String {
 
 fn render_context(report: &MessageContextReport) -> String {
     let mut lines = vec![format!(
-        "{}  {}",
-        report.thread.thread_id, report.thread.title
+        "{}  {}  {}",
+        report.thread.thread_id, report.thread.provider, report.thread.title
     )];
     for message in report
         .before

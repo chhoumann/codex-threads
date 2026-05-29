@@ -16,6 +16,7 @@ pub struct ThreadIndex {
 #[derive(Debug, Clone)]
 pub struct IndexedFileState {
     pub path: String,
+    pub provider: String,
     pub size: u64,
     pub mtime_secs: i64,
 }
@@ -46,6 +47,7 @@ impl ThreadIndex {
 
             CREATE TABLE IF NOT EXISTS threads (
                 thread_id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL DEFAULT 'codex',
                 title TEXT NOT NULL,
                 updated_at TEXT,
                 source_kind TEXT NOT NULL,
@@ -72,8 +74,13 @@ impl ThreadIndex {
                 preview TEXT NOT NULL,
                 FOREIGN KEY(thread_id) REFERENCES threads(thread_id) ON DELETE CASCADE
             );
-
+            "#,
+        )?;
+        self.ensure_column("threads", "provider", "TEXT NOT NULL DEFAULT 'codex'")?;
+        self.conn.execute_batch(
+            r#"
             CREATE INDEX IF NOT EXISTS idx_threads_updated_at ON threads(updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_threads_provider_updated_at ON threads(provider, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_thread_ordinal ON messages(thread_id, ordinal);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
@@ -90,6 +97,21 @@ impl ThreadIndex {
         Ok(())
     }
 
+    fn ensure_column(&self, table: &str, column: &str, definition: &str) -> Result<()> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for existing in columns {
+            if existing? == column {
+                return Ok(());
+            }
+        }
+        self.conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+        Ok(())
+    }
+
     pub fn rebuild(&self) -> Result<()> {
         self.conn.execute_batch(
             r#"
@@ -102,24 +124,46 @@ impl ThreadIndex {
         Ok(())
     }
 
-    pub fn indexed_files(&self) -> Result<HashMap<String, IndexedFileState>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT path, file_size, file_mtime_secs FROM threads")?;
-        let rows = stmt.query_map([], |row| {
-            Ok(IndexedFileState {
-                path: row.get(0)?,
-                size: row.get::<_, i64>(1)? as u64,
-                mtime_secs: row.get(2)?,
-            })
-        })?;
-
+    pub fn indexed_files(
+        &self,
+        provider_filter: Option<&str>,
+    ) -> Result<HashMap<String, IndexedFileState>> {
+        let (sql, provider) = match provider_filter {
+            Some(provider) => (
+                "SELECT path, provider, file_size, file_mtime_secs FROM threads WHERE provider = ?1",
+                Some(provider),
+            ),
+            None => (
+                "SELECT path, provider, file_size, file_mtime_secs FROM threads",
+                None,
+            ),
+        };
         let mut files = HashMap::new();
-        for row in rows {
-            let state = row?;
-            files.insert(state.path.clone(), state);
+        let mut stmt = self.conn.prepare(sql)?;
+        if let Some(provider) = provider {
+            let rows = stmt.query_map(params![provider], map_indexed_file_state)?;
+            for row in rows {
+                let state = row?;
+                files.insert(state.path.clone(), state);
+            }
+        } else {
+            let rows = stmt.query_map([], map_indexed_file_state)?;
+            for row in rows {
+                let state = row?;
+                files.insert(state.path.clone(), state);
+            }
         }
         Ok(files)
+    }
+
+    pub fn indexed_files_for_providers(
+        &self,
+        providers: &[&str],
+    ) -> Result<HashMap<String, IndexedFileState>> {
+        if providers.len() == 1 {
+            return self.indexed_files(Some(providers[0]));
+        }
+        self.indexed_files(None)
     }
 
     pub fn upsert_thread(
@@ -164,11 +208,12 @@ impl ThreadIndex {
         tx.execute(
             r#"
             INSERT INTO threads (
-                thread_id, title, updated_at, source_kind, path, cwd, session_timestamp,
+                thread_id, provider, title, updated_at, source_kind, path, cwd, session_timestamp,
                 originator, source, cli_version, message_count, user_message_count,
                 assistant_message_count, file_size, file_mtime_secs
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
             ON CONFLICT(thread_id) DO UPDATE SET
+                provider = excluded.provider,
                 title = excluded.title,
                 updated_at = excluded.updated_at,
                 source_kind = excluded.source_kind,
@@ -186,6 +231,7 @@ impl ThreadIndex {
             "#,
             params![
                 parsed.thread_id,
+                parsed.provider,
                 parsed.title,
                 parsed.updated_at,
                 parsed.source_kind,
@@ -264,13 +310,33 @@ impl ThreadIndex {
         Ok(())
     }
 
-    pub fn remove_missing_paths(&self, live_paths: &HashSet<String>) -> Result<usize> {
-        let indexed = self.indexed_files()?;
+    pub fn remove_missing_paths(
+        &self,
+        live_paths: &HashSet<String>,
+        providers: &[&str],
+    ) -> Result<usize> {
+        let indexed = self.indexed_files_for_providers(providers)?;
         let mut removed = 0;
-        for path in indexed.keys().filter(|path| !live_paths.contains(*path)) {
+        for state in indexed.values().filter(|state| {
+            providers.contains(&state.provider.as_str()) && !live_paths.contains(&state.path)
+        }) {
+            if let Some(thread_id) = self
+                .conn
+                .query_row(
+                    "SELECT thread_id FROM threads WHERE path = ?1",
+                    params![state.path],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                self.conn.execute(
+                    "DELETE FROM messages_fts WHERE thread_id = ?1",
+                    params![thread_id],
+                )?;
+            }
             removed += self
                 .conn
-                .execute("DELETE FROM threads WHERE path = ?1", params![path])?;
+                .execute("DELETE FROM threads WHERE path = ?1", params![state.path])?;
         }
         Ok(removed)
     }
@@ -297,35 +363,77 @@ impl ThreadIndex {
             .map_err(Into::into)
     }
 
-    pub fn counts(&self) -> Result<(usize, usize)> {
-        let thread_count = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM threads", [], |row| {
-                row.get::<_, i64>(0)
-            })? as usize;
-        let message_count = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM messages", [], |row| {
-                row.get::<_, i64>(0)
-            })? as usize;
-        Ok((thread_count, message_count))
+    pub fn counts_for_provider(&self, provider_filter: Option<&str>) -> Result<(usize, usize)> {
+        if let Some(provider) = provider_filter {
+            let thread_count = self.conn.query_row(
+                "SELECT COUNT(*) FROM threads WHERE provider = ?1",
+                params![provider],
+                |row| row.get::<_, i64>(0),
+            )? as usize;
+            let message_count = self.conn.query_row(
+                r#"
+                SELECT COUNT(*)
+                FROM messages m
+                JOIN threads t ON t.thread_id = m.thread_id
+                WHERE t.provider = ?1
+                "#,
+                params![provider],
+                |row| row.get::<_, i64>(0),
+            )? as usize;
+            Ok((thread_count, message_count))
+        } else {
+            let thread_count = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM threads", [], |row| {
+                    row.get::<_, i64>(0)
+                })? as usize;
+            let message_count = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM messages", [], |row| {
+                    row.get::<_, i64>(0)
+                })? as usize;
+            Ok((thread_count, message_count))
+        }
     }
 
-    pub fn list_threads(&self, limit: usize) -> Result<Vec<ThreadSummary>> {
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT thread_id, title, updated_at, source_kind, path, cwd,
-                   message_count, user_message_count, assistant_message_count
-            FROM threads
-            ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
-            LIMIT ?1
-            "#,
-        )?;
-        map_thread_rows(&mut stmt, params![limit as i64])
+    pub fn list_threads(
+        &self,
+        provider_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ThreadSummary>> {
+        if let Some(provider) = provider_filter {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
+                       message_count, user_message_count, assistant_message_count
+                FROM threads
+                WHERE provider = ?1
+                ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
+                LIMIT ?2
+                "#,
+            )?;
+            map_thread_rows(&mut stmt, params![provider, limit as i64])
+        } else {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
+                       message_count, user_message_count, assistant_message_count
+                FROM threads
+                ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
+                LIMIT ?1
+                "#,
+            )?;
+            map_thread_rows(&mut stmt, params![limit as i64])
+        }
     }
 
-    pub fn resolve_threads(&self, query: &str, limit: usize) -> Result<ResolveReport> {
-        if let Some(summary) = self.get_thread(query)? {
+    pub fn resolve_threads(
+        &self,
+        provider_filter: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<ResolveReport> {
+        if let Some(summary) = self.get_thread(provider_filter, query)? {
             return Ok(ResolveReport {
                 query: query.to_string(),
                 resolved: true,
@@ -335,33 +443,62 @@ impl ThreadIndex {
         }
 
         let like = format!("%{}%", query.to_lowercase());
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT thread_id, title, updated_at, source_kind, path, cwd,
-                   message_count, user_message_count, assistant_message_count
-            FROM threads
-            WHERE LOWER(title) LIKE ?1
-            ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
-            LIMIT ?2
-            "#,
-        )?;
-        let mut matches = map_thread_rows(&mut stmt, params![like, limit as i64])?;
+        let mut matches = if let Some(provider) = provider_filter {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
+                       message_count, user_message_count, assistant_message_count
+                FROM threads
+                WHERE provider = ?1 AND LOWER(title) LIKE ?2
+                ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
+                LIMIT ?3
+                "#,
+            )?;
+            map_thread_rows(&mut stmt, params![provider, like, limit as i64])?
+        } else {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
+                       message_count, user_message_count, assistant_message_count
+                FROM threads
+                WHERE LOWER(title) LIKE ?1
+                ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
+                LIMIT ?2
+                "#,
+            )?;
+            map_thread_rows(&mut stmt, params![like, limit as i64])?
+        };
 
         if matches.is_empty() {
             let query_expr = build_match_query(query);
             if let Some(query_expr) = query_expr {
-                let mut stmt = self.conn.prepare(
-                    r#"
-                    SELECT DISTINCT t.thread_id, t.title, t.updated_at, t.source_kind, t.path, t.cwd,
-                                    t.message_count, t.user_message_count, t.assistant_message_count
-                    FROM messages_fts f
-                    JOIN threads t ON t.thread_id = f.thread_id
-                    WHERE messages_fts MATCH ?1
-                    ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, t.thread_id DESC
-                    LIMIT ?2
-                    "#,
-                )?;
-                matches = map_thread_rows(&mut stmt, params![query_expr, limit as i64])?;
+                matches = if let Some(provider) = provider_filter {
+                    let mut stmt = self.conn.prepare(
+                        r#"
+                        SELECT DISTINCT t.thread_id, t.provider, t.title, t.updated_at, t.source_kind, t.path, t.cwd,
+                                        t.message_count, t.user_message_count, t.assistant_message_count
+                        FROM messages_fts f
+                        JOIN threads t ON t.thread_id = f.thread_id
+                        WHERE t.provider = ?1 AND messages_fts MATCH ?2
+                        ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, t.thread_id DESC
+                        LIMIT ?3
+                        "#,
+                    )?;
+                    map_thread_rows(&mut stmt, params![provider, query_expr, limit as i64])?
+                } else {
+                    let mut stmt = self.conn.prepare(
+                        r#"
+                        SELECT DISTINCT t.thread_id, t.provider, t.title, t.updated_at, t.source_kind, t.path, t.cwd,
+                                        t.message_count, t.user_message_count, t.assistant_message_count
+                        FROM messages_fts f
+                        JOIN threads t ON t.thread_id = f.thread_id
+                        WHERE messages_fts MATCH ?1
+                        ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, t.thread_id DESC
+                        LIMIT ?2
+                        "#,
+                    )?;
+                    map_thread_rows(&mut stmt, params![query_expr, limit as i64])?
+                };
             }
         }
 
@@ -376,36 +513,48 @@ impl ThreadIndex {
         })
     }
 
-    pub fn get_thread(&self, thread_id: &str) -> Result<Option<ThreadSummary>> {
-        self.conn
-            .query_row(
-                r#"
-                SELECT thread_id, title, updated_at, source_kind, path, cwd,
-                       message_count, user_message_count, assistant_message_count
-                FROM threads
-                WHERE thread_id = ?1
-                "#,
-                params![thread_id],
-                |row| {
-                    Ok(ThreadSummary {
-                        thread_id: row.get(0)?,
-                        title: row.get(1)?,
-                        updated_at: row.get(2)?,
-                        source_kind: row.get(3)?,
-                        path: row.get(4)?,
-                        cwd: row.get(5)?,
-                        message_count: row.get::<_, i64>(6)? as usize,
-                        user_message_count: row.get::<_, i64>(7)? as usize,
-                        assistant_message_count: row.get::<_, i64>(8)? as usize,
-                    })
-                },
-            )
-            .optional()
-            .map_err(Into::into)
+    pub fn get_thread(
+        &self,
+        provider_filter: Option<&str>,
+        thread_id: &str,
+    ) -> Result<Option<ThreadSummary>> {
+        if let Some(provider) = provider_filter {
+            self.conn
+                .query_row(
+                    r#"
+                    SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
+                           message_count, user_message_count, assistant_message_count
+                    FROM threads
+                    WHERE provider = ?1 AND thread_id = ?2
+                    "#,
+                    params![provider, thread_id],
+                    map_thread_row,
+                )
+                .optional()
+                .map_err(Into::into)
+        } else {
+            self.conn
+                .query_row(
+                    r#"
+                    SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
+                           message_count, user_message_count, assistant_message_count
+                    FROM threads
+                    WHERE thread_id = ?1
+                    "#,
+                    params![thread_id],
+                    map_thread_row,
+                )
+                .optional()
+                .map_err(Into::into)
+        }
     }
 
-    pub fn read_thread(&self, thread_id: &str) -> Result<Option<ThreadReadReport>> {
-        let Some(thread) = self.get_thread(thread_id)? else {
+    pub fn read_thread(
+        &self,
+        provider_filter: Option<&str>,
+        thread_id: &str,
+    ) -> Result<Option<ThreadReadReport>> {
+        let Some(thread) = self.get_thread(provider_filter, thread_id)? else {
             return Ok(None);
         };
         let messages = self.thread_messages(thread_id)?;
@@ -436,7 +585,12 @@ impl ThreadIndex {
             .map_err(Into::into)
     }
 
-    pub fn search_messages(&self, query: &str, limit: usize) -> Result<MessageSearchReport> {
+    pub fn search_messages(
+        &self,
+        provider_filter: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<MessageSearchReport> {
         let Some(query_expr) = build_match_query(query) else {
             return Ok(MessageSearchReport {
                 query: query.to_string(),
@@ -445,35 +599,38 @@ impl ThreadIndex {
             });
         };
 
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
-                   t.title, t.updated_at
-            FROM messages_fts f
-            JOIN messages m ON m.message_id = f.message_id
-            JOIN threads t ON t.thread_id = m.thread_id
-            WHERE messages_fts MATCH ?1
-            ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, m.ordinal ASC
-            LIMIT ?2
-            "#,
-        )?;
-
-        let rows = stmt.query_map(params![query_expr, limit as i64], |row| {
-            Ok(MessageSearchHit {
-                message: NormalizedMessage {
-                    message_id: row.get(0)?,
-                    thread_id: row.get(1)?,
-                    ordinal: row.get::<_, i64>(2)? as usize,
-                    role: row.get(3)?,
-                    timestamp: row.get(4)?,
-                    text: row.get(5)?,
-                    preview: row.get(6)?,
-                },
-                thread_title: row.get(7)?,
-                thread_updated_at: row.get(8)?,
-            })
-        })?;
-        let hits = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let hits = if let Some(provider) = provider_filter {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
+                       t.title, t.updated_at
+                FROM messages_fts f
+                JOIN messages m ON m.message_id = f.message_id
+                JOIN threads t ON t.thread_id = m.thread_id
+                WHERE t.provider = ?1 AND messages_fts MATCH ?2
+                ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, m.ordinal ASC
+                LIMIT ?3
+                "#,
+            )?;
+            let rows =
+                stmt.query_map(params![provider, query_expr, limit as i64], map_search_hit)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
+                       t.title, t.updated_at
+                FROM messages_fts f
+                JOIN messages m ON m.message_id = f.message_id
+                JOIN threads t ON t.thread_id = m.thread_id
+                WHERE messages_fts MATCH ?1
+                ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, m.ordinal ASC
+                LIMIT ?2
+                "#,
+            )?;
+            let rows = stmt.query_map(params![query_expr, limit as i64], map_search_hit)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
 
         Ok(MessageSearchReport {
             query: query.to_string(),
@@ -484,38 +641,43 @@ impl ThreadIndex {
 
     pub fn message_context(
         &self,
+        provider_filter: Option<&str>,
         message_id: &str,
         before: usize,
         after: usize,
     ) -> Result<Option<MessageContextReport>> {
-        let anchor = self
-            .conn
-            .query_row(
-                r#"
-                SELECT message_id, thread_id, ordinal, role, timestamp, text, preview
-                FROM messages
-                WHERE message_id = ?1
-                "#,
-                params![message_id],
-                |row| {
-                    Ok(NormalizedMessage {
-                        message_id: row.get(0)?,
-                        thread_id: row.get(1)?,
-                        ordinal: row.get::<_, i64>(2)? as usize,
-                        role: row.get(3)?,
-                        timestamp: row.get(4)?,
-                        text: row.get(5)?,
-                        preview: row.get(6)?,
-                    })
-                },
-            )
-            .optional()?;
+        let anchor = if let Some(provider) = provider_filter {
+            self.conn
+                .query_row(
+                    r#"
+                    SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview
+                    FROM messages m
+                    JOIN threads t ON t.thread_id = m.thread_id
+                    WHERE t.provider = ?1 AND m.message_id = ?2
+                    "#,
+                    params![provider, message_id],
+                    map_normalized_message,
+                )
+                .optional()?
+        } else {
+            self.conn
+                .query_row(
+                    r#"
+                    SELECT message_id, thread_id, ordinal, role, timestamp, text, preview
+                    FROM messages
+                    WHERE message_id = ?1
+                    "#,
+                    params![message_id],
+                    map_normalized_message,
+                )
+                .optional()?
+        };
 
         let Some(anchor) = anchor else {
             return Ok(None);
         };
         let thread = self
-            .get_thread(&anchor.thread_id)?
+            .get_thread(provider_filter, &anchor.thread_id)?
             .ok_or_else(|| anyhow!("missing thread for {}", anchor.thread_id))?;
 
         let before_messages = self.ordinal_slice(
@@ -587,25 +749,67 @@ fn map_thread_rows<P>(stmt: &mut rusqlite::Statement<'_>, params: P) -> Result<V
 where
     P: rusqlite::Params,
 {
-    let rows = stmt.query_map(params, |row| {
-        Ok(ThreadSummary {
-            thread_id: row.get(0)?,
-            title: row.get(1)?,
-            updated_at: row.get(2)?,
-            source_kind: row.get(3)?,
-            path: row.get(4)?,
-            cwd: row.get(5)?,
-            message_count: row.get::<_, i64>(6)? as usize,
-            user_message_count: row.get::<_, i64>(7)? as usize,
-            assistant_message_count: row.get::<_, i64>(8)? as usize,
-        })
-    })?;
+    let rows = stmt.query_map(params, map_thread_row)?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(Into::into)
 }
 
+fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
+    Ok(ThreadSummary {
+        thread_id: row.get(0)?,
+        provider: row.get(1)?,
+        title: row.get(2)?,
+        updated_at: row.get(3)?,
+        source_kind: row.get(4)?,
+        path: row.get(5)?,
+        cwd: row.get(6)?,
+        message_count: row.get::<_, i64>(7)? as usize,
+        user_message_count: row.get::<_, i64>(8)? as usize,
+        assistant_message_count: row.get::<_, i64>(9)? as usize,
+    })
+}
+
+fn map_search_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSearchHit> {
+    Ok(MessageSearchHit {
+        message: NormalizedMessage {
+            message_id: row.get(0)?,
+            thread_id: row.get(1)?,
+            ordinal: row.get::<_, i64>(2)? as usize,
+            role: row.get(3)?,
+            timestamp: row.get(4)?,
+            text: row.get(5)?,
+            preview: row.get(6)?,
+        },
+        thread_title: row.get(7)?,
+        thread_updated_at: row.get(8)?,
+    })
+}
+
+fn map_normalized_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<NormalizedMessage> {
+    Ok(NormalizedMessage {
+        message_id: row.get(0)?,
+        thread_id: row.get(1)?,
+        ordinal: row.get::<_, i64>(2)? as usize,
+        role: row.get(3)?,
+        timestamp: row.get(4)?,
+        text: row.get(5)?,
+        preview: row.get(6)?,
+    })
+}
+
+fn map_indexed_file_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedFileState> {
+    Ok(IndexedFileState {
+        path: row.get(0)?,
+        provider: row.get(1)?,
+        size: row.get::<_, i64>(2)? as u64,
+        mtime_secs: row.get(3)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use tempfile::tempdir;
 
     use super::{ThreadIndex, build_match_query};
@@ -627,13 +831,13 @@ mod tests {
         let path = "/tmp/rollout-2026-05-11T17-57-40-child.jsonl";
 
         index
-            .upsert_thread(&parsed_thread("old-thread", path), 10, 1)
+            .upsert_thread(&parsed_thread("codex", "old-thread", path), 10, 1)
             .unwrap();
         index
-            .upsert_thread(&parsed_thread("new-thread", path), 20, 2)
+            .upsert_thread(&parsed_thread("codex", "new-thread", path), 20, 2)
             .unwrap();
 
-        assert_eq!(index.counts().unwrap(), (1, 1));
+        assert_eq!(index.counts_for_provider(None).unwrap(), (1, 1));
         let message_id = index
             .conn
             .query_row("SELECT message_id FROM messages", [], |row| {
@@ -652,9 +856,92 @@ mod tests {
         assert_eq!(old_fts_count, 0);
     }
 
-    fn parsed_thread(thread_id: &str, path: &str) -> ParsedThread {
+    #[test]
+    fn provider_filtering_keeps_other_sources_when_pruning() {
+        let tempdir = tempdir().unwrap();
+        let db_path = tempdir.path().join("index.sqlite");
+        let mut index = ThreadIndex::open(&db_path).unwrap();
+
+        index
+            .upsert_thread(
+                &parsed_thread("codex", "codex-thread", "/tmp/codex.jsonl"),
+                10,
+                1,
+            )
+            .unwrap();
+        index
+            .upsert_thread(
+                &parsed_thread("claude", "claude:claude-thread", "/tmp/claude.jsonl"),
+                10,
+                1,
+            )
+            .unwrap();
+
+        let removed = index
+            .remove_missing_paths(&HashSet::new(), &["codex"])
+            .unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(index.get_thread(None, "codex-thread").unwrap().is_none());
+        assert!(
+            index
+                .get_thread(None, "claude:claude-thread")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            index.list_threads(Some("claude"), 10).unwrap()[0].provider,
+            "claude"
+        );
+    }
+
+    #[test]
+    fn opening_old_index_adds_provider_column() {
+        let tempdir = tempdir().unwrap();
+        let db_path = tempdir.path().join("index.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE threads (
+                    thread_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    updated_at TEXT,
+                    source_kind TEXT NOT NULL,
+                    path TEXT NOT NULL UNIQUE,
+                    cwd TEXT,
+                    session_timestamp TEXT,
+                    originator TEXT,
+                    source TEXT,
+                    cli_version TEXT,
+                    message_count INTEGER NOT NULL,
+                    user_message_count INTEGER NOT NULL,
+                    assistant_message_count INTEGER NOT NULL,
+                    file_size INTEGER NOT NULL,
+                    file_mtime_secs INTEGER NOT NULL
+                );
+                "#,
+            )
+            .unwrap();
+        }
+
+        let index = ThreadIndex::open(&db_path).unwrap();
+        let provider_count = index
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('threads') WHERE name = 'provider'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+
+        assert_eq!(provider_count, 1);
+    }
+
+    fn parsed_thread(provider: &str, thread_id: &str, path: &str) -> ParsedThread {
         ParsedThread {
             thread_id: thread_id.to_string(),
+            provider: provider.to_string(),
             title: "title".to_string(),
             updated_at: None,
             source_kind: "live".to_string(),

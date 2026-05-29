@@ -27,7 +27,9 @@ pub struct DoctorReport {
     pub ok: bool,
     pub version: String,
     pub mode: String,
+    pub source: String,
     pub codex_home: String,
+    pub claude_home: String,
     pub auth: AuthStatus,
     pub sources: Vec<SourceStatus>,
     pub index: IndexStatus,
@@ -50,6 +52,7 @@ pub struct SyncReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct ThreadSummary {
     pub thread_id: String,
+    pub provider: String,
     pub title: String,
     pub updated_at: Option<String>,
     pub source_kind: String,
@@ -126,6 +129,7 @@ pub struct RawSessionReport {
 #[derive(Debug, Clone)]
 pub struct ParsedThread {
     pub thread_id: String,
+    pub provider: String,
     pub title: String,
     pub updated_at: Option<String>,
     pub source_kind: String,
