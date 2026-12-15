@@ -46,14 +46,17 @@ impl CliError {
 
 impl From<anyhow::Error> for CliError {
     fn from(value: anyhow::Error) -> Self {
-        Self::new("internal_error", value.to_string())
+        Self::new("internal_error", format!("{value:#}"))
     }
 }
 
 pub fn run(cli: Cli) -> Result<(), CliError> {
     let paths = app_paths(&cli)?;
     match &cli.command {
-        Command::Doctor => print_output(&cli, &doctor(&paths)?, Some(render_doctor(&paths)?)),
+        Command::Doctor => {
+            let report = doctor(&paths)?;
+            print_output(&cli, &report, Some(render_doctor(&report)))
+        }
         Command::Sync(args) => print_output(&cli, &sync(&paths, args.rebuild)?, None),
         Command::Threads(command) => match &command.command {
             ThreadsSubcommand::List(args) => {
@@ -141,10 +144,16 @@ fn app_paths(cli: &Cli) -> Result<AppPaths, CliError> {
 }
 
 fn doctor(paths: &AppPaths) -> Result<DoctorReport> {
-    let index = ThreadIndex::open(&paths.index_path)?;
-    let (thread_count, message_count) =
-        index.counts_for_provider(paths.source.provider_filter())?;
-    let last_sync = index.get_metadata("last_sync")?;
+    let exists = paths.index_path.try_exists()?;
+    let ((thread_count, message_count), last_sync) = if exists {
+        let index = ThreadIndex::open(&paths.index_path)?;
+        (
+            index.counts_for_provider(paths.source.provider_filter())?,
+            index.get_metadata("last_sync")?,
+        )
+    } else {
+        ((0, 0), None)
+    };
     let sources = vec![
         SourceStatus {
             name: "sessions".to_string(),
@@ -189,7 +198,7 @@ fn doctor(paths: &AppPaths) -> Result<DoctorReport> {
         },
         sources,
         index: IndexStatus {
-            exists: paths.index_path.exists(),
+            exists,
             path: paths.index_path.display().to_string(),
             thread_count,
             message_count,
@@ -199,21 +208,21 @@ fn doctor(paths: &AppPaths) -> Result<DoctorReport> {
 }
 
 fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
-    let mut index = ThreadIndex::open(&paths.index_path)?;
-    if rebuild {
-        index.rebuild()?;
-    }
-
-    let title_map = read_session_index(&paths.codex_home)?;
-    let claude_title_map = read_claude_session_index(&paths.claude_home)?;
     let mut source_files = Vec::new();
+    let mut title_map = Default::default();
+    let mut claude_title_map = Default::default();
     if paths.source.providers().contains(&"codex") {
+        title_map = read_session_index(&paths.codex_home)?;
         source_files.extend(scan_source_files(&paths.codex_home)?);
     }
     if paths.source.providers().contains(&"claude") {
+        claude_title_map = read_claude_session_index(&paths.claude_home)?;
         source_files.extend(scan_claude_source_files(&paths.claude_home)?);
     }
     source_files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let index = ThreadIndex::open(&paths.index_path)?;
+    let tx = index.begin_sync(rebuild, paths.source.provider_filter())?;
     let indexed_files = index.indexed_files_for_providers(paths.source.providers())?;
     let mut indexed_threads = 0;
     let mut indexed_messages = 0;
@@ -247,7 +256,7 @@ fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
                 infer_claude_title_override(&claude_title_map, &source_file.path),
             )?,
             provider => {
-                return Err(anyhow::anyhow!("unsupported source provider: {provider}").into());
+                anyhow::bail!("unsupported source provider: {provider}");
             }
         };
         if parsed.messages.is_empty() {
@@ -264,6 +273,7 @@ fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
     let removed_threads = index.remove_missing_paths(&live_paths, paths.source.providers())?;
     let last_sync = iso_timestamp();
     index.set_metadata("last_sync", &last_sync)?;
+    tx.commit()?;
 
     Ok(SyncReport {
         ok: true,
@@ -352,10 +362,10 @@ fn raw_session_report(
 ) -> Result<RawSessionReport, CliError> {
     let path = thread_path(paths, thread_id)?;
     let mut records = load_raw_records(&path)?;
-    if let Some(limit) = limit {
-        if records.len() > limit {
-            records = records.split_off(records.len() - limit);
-        }
+    if let Some(limit) = limit
+        && records.len() > limit
+    {
+        records = records.split_off(records.len() - limit);
     }
     Ok(RawSessionReport {
         thread_id: thread_id.to_string(),
@@ -431,7 +441,7 @@ fn thread_id_candidates(source: SourceSelection, thread_id: &str) -> Vec<String>
 }
 
 fn open_index(paths: &AppPaths) -> Result<ThreadIndex, CliError> {
-    if !paths.index_path.exists() {
+    if !paths.index_path.try_exists().map_err(anyhow::Error::from)? {
         return Err(CliError::new(
             "index_missing",
             format!(
@@ -472,9 +482,8 @@ pub fn print_error(json: bool, error: CliError) {
     }
 }
 
-fn render_doctor(paths: &AppPaths) -> Result<String> {
-    let report = doctor(paths)?;
-    Ok(format!(
+fn render_doctor(report: &DoctorReport) -> String {
+    format!(
         "codex-threads {}\nmode: {}\nsource: {}\ncodex home: {}\nclaude home: {}\nindex: {} ({}, {} messages)\nlast sync: {}",
         report.version,
         report.mode,
@@ -484,11 +493,8 @@ fn render_doctor(paths: &AppPaths) -> Result<String> {
         report.index.path,
         report.index.thread_count,
         report.index.message_count,
-        report
-            .index
-            .last_sync
-            .unwrap_or_else(|| "never".to_string()),
-    ))
+        report.index.last_sync.as_deref().unwrap_or("never"),
+    )
 }
 
 fn render_threads_list(threads: &[crate::model::ThreadSummary]) -> String {

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::model::{
     MessageContextReport, MessageSearchHit, MessageSearchReport, NormalizedMessage, ParsedThread,
@@ -79,8 +79,12 @@ impl ThreadIndex {
         self.ensure_column("threads", "provider", "TEXT NOT NULL DEFAULT 'codex'")?;
         self.conn.execute_batch(
             r#"
-            CREATE INDEX IF NOT EXISTS idx_threads_updated_at ON threads(updated_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_threads_provider_updated_at ON threads(provider, updated_at DESC);
+            DROP INDEX IF EXISTS idx_threads_updated_at;
+            DROP INDEX IF EXISTS idx_threads_provider_updated_at;
+            CREATE INDEX IF NOT EXISTS idx_threads_recency
+                ON threads(COALESCE(updated_at, session_timestamp) DESC, thread_id DESC);
+            CREATE INDEX IF NOT EXISTS idx_threads_provider_recency
+                ON threads(provider, COALESCE(updated_at, session_timestamp) DESC, thread_id DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_thread_ordinal ON messages(thread_id, ordinal);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
@@ -112,16 +116,20 @@ impl ThreadIndex {
         Ok(())
     }
 
-    pub fn rebuild(&self) -> Result<()> {
-        self.conn.execute_batch(
-            r#"
-            DELETE FROM messages_fts;
-            DELETE FROM messages;
-            DELETE FROM threads;
-            DELETE FROM metadata;
-            "#,
-        )?;
-        Ok(())
+    pub fn begin_sync(&self, rebuild: bool, provider: Option<&str>) -> Result<Transaction<'_>> {
+        let tx = self.conn.unchecked_transaction()?;
+        if rebuild {
+            if let Some(provider) = provider {
+                tx.execute(
+                    "DELETE FROM messages_fts WHERE thread_id IN (SELECT thread_id FROM threads WHERE provider = ?1)",
+                    [provider],
+                )?;
+                tx.execute("DELETE FROM threads WHERE provider = ?1", [provider])?;
+            } else {
+                tx.execute_batch("DELETE FROM messages_fts; DELETE FROM threads;")?;
+            }
+        }
+        Ok(tx)
     }
 
     pub fn indexed_files(
@@ -166,33 +174,30 @@ impl ThreadIndex {
         self.indexed_files(None)
     }
 
+    // Messages cascade on thread deletion, but FTS5 needs explicit cleanup.
+    fn remove_threads(&self, path: &str, thread_id: Option<&str>) -> Result<usize> {
+        let mut stmt = self
+            .conn
+            .prepare("DELETE FROM threads WHERE path = ?1 OR thread_id = ?2 RETURNING thread_id")?;
+        let mut rows = stmt.query(params![path, thread_id])?;
+        let mut removed = 0;
+        while let Some(row) = rows.next()? {
+            self.conn.execute(
+                "DELETE FROM messages_fts WHERE thread_id = ?1",
+                [row.get::<_, String>(0)?],
+            )?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
     pub fn upsert_thread(
-        &mut self,
+        &self,
         parsed: &ParsedThread,
         file_size: u64,
         file_mtime_secs: i64,
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        let existing_thread_id_for_path = tx
-            .query_row(
-                "SELECT thread_id FROM threads WHERE path = ?1",
-                params![parsed.path],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-
-        if let Some(existing_thread_id) = existing_thread_id_for_path {
-            if existing_thread_id != parsed.thread_id {
-                tx.execute(
-                    "DELETE FROM messages_fts WHERE thread_id = ?1",
-                    params![existing_thread_id],
-                )?;
-                tx.execute(
-                    "DELETE FROM threads WHERE thread_id = ?1",
-                    params![existing_thread_id],
-                )?;
-            }
-        }
+        self.remove_threads(&parsed.path, Some(&parsed.thread_id))?;
 
         let user_message_count = parsed
             .messages
@@ -205,29 +210,13 @@ impl ThreadIndex {
             .filter(|msg| msg.role == "assistant")
             .count();
 
-        tx.execute(
+        self.conn.execute(
             r#"
             INSERT INTO threads (
                 thread_id, provider, title, updated_at, source_kind, path, cwd, session_timestamp,
                 originator, source, cli_version, message_count, user_message_count,
                 assistant_message_count, file_size, file_mtime_secs
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-            ON CONFLICT(thread_id) DO UPDATE SET
-                provider = excluded.provider,
-                title = excluded.title,
-                updated_at = excluded.updated_at,
-                source_kind = excluded.source_kind,
-                path = excluded.path,
-                cwd = excluded.cwd,
-                session_timestamp = excluded.session_timestamp,
-                originator = excluded.originator,
-                source = excluded.source,
-                cli_version = excluded.cli_version,
-                message_count = excluded.message_count,
-                user_message_count = excluded.user_message_count,
-                assistant_message_count = excluded.assistant_message_count,
-                file_size = excluded.file_size,
-                file_mtime_secs = excluded.file_mtime_secs
             "#,
             params![
                 parsed.thread_id,
@@ -249,64 +238,47 @@ impl ThreadIndex {
             ],
         )?;
 
-        tx.execute(
-            "DELETE FROM messages WHERE thread_id = ?1",
-            params![parsed.thread_id],
+        let mut insert_message = self.conn.prepare(
+            "INSERT INTO messages (message_id, thread_id, ordinal, role, timestamp, text, preview)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
-        tx.execute(
-            "DELETE FROM messages_fts WHERE thread_id = ?1",
-            params![parsed.thread_id],
+        let mut insert_message_fts = self.conn.prepare(
+            "INSERT INTO messages_fts (message_id, thread_id, role, title, text)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
 
-        {
-            let mut insert_message = tx.prepare(
-                r#"
-                INSERT INTO messages (message_id, thread_id, ordinal, role, timestamp, text, preview)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                "#,
-            )?;
-            let mut insert_message_fts = tx.prepare(
-                r#"
-                INSERT INTO messages_fts (message_id, thread_id, role, title, text)
-                VALUES (?1, ?2, ?3, ?4, ?5)
-                "#,
-            )?;
-
-            for message in &parsed.messages {
-                insert_message
-                    .execute(params![
-                        message.message_id,
-                        message.thread_id,
-                        message.ordinal as i64,
-                        message.role,
-                        message.timestamp,
-                        message.text,
-                        message.preview,
-                    ])
-                    .with_context(|| {
-                        format!(
-                            "failed to index message {} from {}",
-                            message.message_id, parsed.path
-                        )
-                    })?;
-                insert_message_fts
-                    .execute(params![
-                        message.message_id,
-                        message.thread_id,
-                        message.role,
-                        parsed.title,
-                        message.text,
-                    ])
-                    .with_context(|| {
-                        format!(
-                            "failed to index message FTS row {} from {}",
-                            message.message_id, parsed.path
-                        )
-                    })?;
-            }
+        for message in &parsed.messages {
+            insert_message
+                .execute(params![
+                    message.message_id,
+                    message.thread_id,
+                    message.ordinal as i64,
+                    message.role,
+                    message.timestamp,
+                    message.text,
+                    message.preview,
+                ])
+                .with_context(|| {
+                    format!(
+                        "failed to index message {} from {}",
+                        message.message_id, parsed.path
+                    )
+                })?;
+            insert_message_fts
+                .execute(params![
+                    message.message_id,
+                    message.thread_id,
+                    message.role,
+                    parsed.title,
+                    message.text,
+                ])
+                .with_context(|| {
+                    format!(
+                        "failed to index message FTS row {} from {}",
+                        message.message_id, parsed.path
+                    )
+                })?;
         }
-
-        tx.commit()?;
         Ok(())
     }
 
@@ -320,23 +292,7 @@ impl ThreadIndex {
         for state in indexed.values().filter(|state| {
             providers.contains(&state.provider.as_str()) && !live_paths.contains(&state.path)
         }) {
-            if let Some(thread_id) = self
-                .conn
-                .query_row(
-                    "SELECT thread_id FROM threads WHERE path = ?1",
-                    params![state.path],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-            {
-                self.conn.execute(
-                    "DELETE FROM messages_fts WHERE thread_id = ?1",
-                    params![thread_id],
-                )?;
-            }
-            removed += self
-                .conn
-                .execute("DELETE FROM threads WHERE path = ?1", params![state.path])?;
+            removed += self.remove_threads(&state.path, None)?;
         }
         Ok(removed)
     }
@@ -827,7 +783,7 @@ mod tests {
     fn upsert_replaces_thread_indexed_at_same_path() {
         let tempdir = tempdir().unwrap();
         let db_path = tempdir.path().join("index.sqlite");
-        let mut index = ThreadIndex::open(&db_path).unwrap();
+        let index = ThreadIndex::open(&db_path).unwrap();
         let path = "/tmp/rollout-2026-05-11T17-57-40-child.jsonl";
 
         index
@@ -860,7 +816,7 @@ mod tests {
     fn provider_filtering_keeps_other_sources_when_pruning() {
         let tempdir = tempdir().unwrap();
         let db_path = tempdir.path().join("index.sqlite");
-        let mut index = ThreadIndex::open(&db_path).unwrap();
+        let index = ThreadIndex::open(&db_path).unwrap();
 
         index
             .upsert_thread(

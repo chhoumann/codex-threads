@@ -5,10 +5,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
-use walkdir::WalkDir;
 
 use crate::model::{NormalizedMessage, ParsedThread};
-use crate::session::{SourceFile, preview_text};
+use crate::session::{SourceFile, preview_text, scan_root, walk_files};
 
 #[derive(Debug, Clone)]
 pub struct ClaudeSessionIndexEntry {
@@ -22,26 +21,19 @@ pub fn read_claude_session_index(
 ) -> Result<HashMap<String, ClaudeSessionIndexEntry>> {
     let mut entries = HashMap::new();
     let projects = claude_home.join("projects");
-    if !projects.exists() {
-        return Ok(entries);
-    }
-
-    for entry in WalkDir::new(&projects)
-        .max_depth(2)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_file())
-    {
-        let path = entry.path();
-        if path.file_name().and_then(|name| name.to_str()) != Some("sessions-index.json") {
-            continue;
+    walk_files(&projects, Some(2), |path, _| {
+        if path
+            .file_name()
+            .is_none_or(|name| name != "sessions-index.json")
+        {
+            return Ok(false);
         }
         let value: Value = serde_json::from_reader(
             File::open(path).with_context(|| format!("failed to open {}", path.display()))?,
         )
         .with_context(|| format!("failed to parse {}", path.display()))?;
         let Some(index_entries) = value.get("entries").and_then(Value::as_array) else {
-            continue;
+            return Ok(false);
         };
         for item in index_entries {
             let Some(session_id) = item.get("sessionId").and_then(Value::as_str) else {
@@ -68,45 +60,20 @@ pub fn read_claude_session_index(
                 },
             );
         }
-    }
-
+        Ok(false)
+    })?;
     Ok(entries)
 }
 
 pub fn scan_claude_source_files(claude_home: &Path) -> Result<Vec<SourceFile>> {
     let mut files = Vec::new();
-    let projects = claude_home.join("projects");
-    if !projects.exists() {
-        return Ok(files);
-    }
-
-    for entry in WalkDir::new(projects)
-        .min_depth(2)
-        .max_depth(2)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_file())
-    {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let metadata = entry.metadata()?;
-        let modified = metadata.modified()?;
-        let mtime_secs = modified
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs() as i64)
-            .unwrap_or_default();
-        files.push(SourceFile {
-            path: path.to_path_buf(),
-            provider: "claude",
-            source_kind: "project",
-            size: metadata.len(),
-            mtime_secs,
-        });
-    }
-
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    scan_root(
+        &claude_home.join("projects"),
+        "claude",
+        "project",
+        Some(2),
+        &mut files,
+    )?;
     Ok(files)
 }
 
@@ -180,17 +147,16 @@ pub fn parse_claude_thread_file(
 
         match record_type {
             "custom-title" => {
-                if let Some(title) = value.get("customTitle").and_then(Value::as_str) {
-                    if !title.trim().is_empty() {
-                        custom_title = Some(title.trim().to_string());
-                    }
+                if let Some(title) =
+                    first_non_empty([value.get("customTitle").and_then(Value::as_str)])
+                {
+                    custom_title = Some(title.to_string());
                 }
             }
             "ai-title" => {
-                if let Some(title) = value.get("aiTitle").and_then(Value::as_str) {
-                    if !title.trim().is_empty() {
-                        ai_title = Some(title.trim().to_string());
-                    }
+                if let Some(title) = first_non_empty([value.get("aiTitle").and_then(Value::as_str)])
+                {
+                    ai_title = Some(title.to_string());
                 }
             }
             "user" | "assistant" => {
@@ -267,31 +233,11 @@ pub fn parse_claude_thread_file(
 pub fn locate_claude_thread_file(claude_home: &Path, thread_id: &str) -> Result<Option<PathBuf>> {
     let needle = thread_id.strip_prefix("claude:").unwrap_or(thread_id);
     let projects = claude_home.join("projects");
-    if !projects.exists() {
-        return Ok(None);
-    }
-
-    for entry in WalkDir::new(projects)
-        .min_depth(2)
-        .max_depth(2)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_file())
-    {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let matches = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(|stem| stem == needle)
-            .unwrap_or(false);
-        if matches {
-            return Ok(Some(path.to_path_buf()));
-        }
-    }
-    Ok(None)
+    walk_files(&projects, Some(2), |path, depth| {
+        Ok(depth == 2
+            && path.extension().is_some_and(|ext| ext == "jsonl")
+            && path.file_stem().is_some_and(|stem| stem == needle))
+    })
 }
 
 fn parse_claude_message_record(value: &Value) -> Option<(&str, String)> {
