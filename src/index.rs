@@ -29,17 +29,37 @@ impl ThreadIndex {
         }
         let conn =
             Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-        let index = Self { conn };
+        let mut index = Self { conn };
         index.init()?;
         Ok(index)
     }
 
-    fn init(&self) -> Result<()> {
-        self.conn.execute_batch(
-            r#"
-            PRAGMA journal_mode = WAL;
-            PRAGMA foreign_keys = ON;
+    fn init(&mut self) -> Result<()> {
+        self.conn
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        let version = |conn: &Connection| {
+            conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+        };
+        if version(&self.conn)? != 0 {
+            return Ok(());
+        }
 
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Another process may have upgraded while we waited for the writer lock.
+        if version(&tx)? != 0 {
+            return Ok(());
+        }
+        let upgrade = tx.table_exists(None, "messages")?;
+        if upgrade {
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS messages_fts;
+                 ALTER TABLE messages RENAME TO old_messages;",
+            )?;
+        }
+        tx.execute_batch(
+            r#"
             CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -64,8 +84,9 @@ impl ThreadIndex {
                 file_mtime_secs INTEGER NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS messages (
-                message_id TEXT PRIMARY KEY,
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY,
+                message_id TEXT NOT NULL UNIQUE,
                 thread_id TEXT NOT NULL,
                 ordinal INTEGER NOT NULL,
                 role TEXT NOT NULL,
@@ -76,43 +97,59 @@ impl ThreadIndex {
             );
             "#,
         )?;
-        self.ensure_column("threads", "provider", "TEXT NOT NULL DEFAULT 'codex'")?;
-        self.conn.execute_batch(
+        if !tx.column_exists(None, "threads", "provider")? {
+            tx.execute_batch(
+                "ALTER TABLE threads ADD COLUMN provider TEXT NOT NULL DEFAULT 'codex'",
+            )?;
+        }
+        if upgrade {
+            tx.execute_batch(
+                "INSERT INTO messages
+                 SELECT rowid, message_id, thread_id, ordinal, role, timestamp, text, preview
+                 FROM old_messages;
+                 DROP TABLE old_messages;",
+            )?;
+        }
+        tx.execute_batch(
             r#"
             DROP INDEX IF EXISTS idx_threads_updated_at;
             DROP INDEX IF EXISTS idx_threads_provider_updated_at;
-            CREATE INDEX IF NOT EXISTS idx_threads_recency
-                ON threads(COALESCE(updated_at, session_timestamp) DESC, thread_id DESC);
-            CREATE INDEX IF NOT EXISTS idx_threads_provider_recency
-                ON threads(provider, COALESCE(updated_at, session_timestamp) DESC, thread_id DESC);
-            CREATE INDEX IF NOT EXISTS idx_messages_thread_ordinal ON messages(thread_id, ordinal);
+            DROP INDEX IF EXISTS idx_threads_recency;
+            DROP INDEX IF EXISTS idx_threads_provider_recency;
+            CREATE INDEX idx_threads_recency
+                ON threads(COALESCE(updated_at, session_timestamp) DESC, thread_id DESC,
+                           provider, title, updated_at, session_timestamp, source_kind, path, cwd,
+                           message_count, user_message_count, assistant_message_count);
+            CREATE INDEX idx_threads_provider_recency
+                ON threads(provider, COALESCE(updated_at, session_timestamp) DESC, thread_id DESC,
+                           title, updated_at, session_timestamp, source_kind, path, cwd,
+                           message_count, user_message_count, assistant_message_count);
+            CREATE INDEX idx_messages_thread_ordinal ON messages(thread_id, ordinal);
 
-            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
-            USING fts5(
-                message_id UNINDEXED,
-                thread_id UNINDEXED,
-                role UNINDEXED,
-                title,
-                text,
-                tokenize = 'unicode61'
+            -- The explicit integer key keeps FTS rowids stable across VACUUM.
+            CREATE VIEW message_content AS
+                SELECT m.id, t.title, m.text
+                FROM messages m JOIN threads t ON t.thread_id = m.thread_id;
+            CREATE VIRTUAL TABLE messages_fts USING fts5(
+                title, text,
+                content='message_content', content_rowid='id',
+                tokenize='unicode61', columnsize=0
             );
+            INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+
+            CREATE TRIGGER index_message AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, title, text)
+                SELECT new.id, title, new.text FROM threads WHERE thread_id = new.thread_id;
+            END;
+            -- FTS needs the old title and text before the foreign key cascade.
+            CREATE TRIGGER unindex_thread BEFORE DELETE ON threads BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, title, text)
+                SELECT 'delete', id, old.title, text FROM messages WHERE thread_id = old.thread_id;
+            END;
+            PRAGMA user_version = 1;
             "#,
         )?;
-        Ok(())
-    }
-
-    fn ensure_column(&self, table: &str, column: &str, definition: &str) -> Result<()> {
-        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
-        let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
-        for existing in columns {
-            if existing? == column {
-                return Ok(());
-            }
-        }
-        self.conn.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
-            [],
-        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -120,13 +157,9 @@ impl ThreadIndex {
         let tx = self.conn.unchecked_transaction()?;
         if rebuild {
             if let Some(provider) = provider {
-                tx.execute(
-                    "DELETE FROM messages_fts WHERE thread_id IN (SELECT thread_id FROM threads WHERE provider = ?1)",
-                    [provider],
-                )?;
                 tx.execute("DELETE FROM threads WHERE provider = ?1", [provider])?;
             } else {
-                tx.execute_batch("DELETE FROM messages_fts; DELETE FROM threads;")?;
+                tx.execute_batch("DELETE FROM threads;")?;
             }
         }
         Ok(tx)
@@ -174,21 +207,11 @@ impl ThreadIndex {
         self.indexed_files(None)
     }
 
-    // Messages cascade on thread deletion, but FTS5 needs explicit cleanup.
     fn remove_threads(&self, path: &str, thread_id: Option<&str>) -> Result<usize> {
-        let mut stmt = self
-            .conn
-            .prepare("DELETE FROM threads WHERE path = ?1 OR thread_id = ?2 RETURNING thread_id")?;
-        let mut rows = stmt.query(params![path, thread_id])?;
-        let mut removed = 0;
-        while let Some(row) = rows.next()? {
-            self.conn.execute(
-                "DELETE FROM messages_fts WHERE thread_id = ?1",
-                [row.get::<_, String>(0)?],
-            )?;
-            removed += 1;
-        }
-        Ok(removed)
+        Ok(self.conn.execute(
+            "DELETE FROM threads WHERE path = ?1 OR thread_id = ?2",
+            params![path, thread_id],
+        )?)
     }
 
     pub fn upsert_thread(
@@ -242,11 +265,6 @@ impl ThreadIndex {
             "INSERT INTO messages (message_id, thread_id, ordinal, role, timestamp, text, preview)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
-        let mut insert_message_fts = self.conn.prepare(
-            "INSERT INTO messages_fts (message_id, thread_id, role, title, text)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
-
         for message in &parsed.messages {
             insert_message
                 .execute(params![
@@ -261,20 +279,6 @@ impl ThreadIndex {
                 .with_context(|| {
                     format!(
                         "failed to index message {} from {}",
-                        message.message_id, parsed.path
-                    )
-                })?;
-            insert_message_fts
-                .execute(params![
-                    message.message_id,
-                    message.thread_id,
-                    message.role,
-                    parsed.title,
-                    message.text,
-                ])
-                .with_context(|| {
-                    format!(
-                        "failed to index message FTS row {} from {}",
                         message.message_id, parsed.path
                     )
                 })?;
@@ -431,11 +435,13 @@ impl ThreadIndex {
                 matches = if let Some(provider) = provider_filter {
                     let mut stmt = self.conn.prepare(
                         r#"
-                        SELECT DISTINCT t.thread_id, t.provider, t.title, t.updated_at, t.source_kind, t.path, t.cwd,
-                                        t.message_count, t.user_message_count, t.assistant_message_count
-                        FROM messages_fts f
-                        JOIN threads t ON t.thread_id = f.thread_id
-                        WHERE t.provider = ?1 AND messages_fts MATCH ?2
+                        SELECT t.thread_id, t.provider, t.title, t.updated_at, t.source_kind, t.path, t.cwd,
+                               t.message_count, t.user_message_count, t.assistant_message_count
+                        FROM threads t
+                        WHERE t.provider = ?1 AND t.thread_id IN (
+                            SELECT m.thread_id FROM messages_fts f
+                            JOIN messages m ON m.id = f.rowid WHERE messages_fts MATCH ?2
+                        )
                         ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, t.thread_id DESC
                         LIMIT ?3
                         "#,
@@ -444,11 +450,13 @@ impl ThreadIndex {
                 } else {
                     let mut stmt = self.conn.prepare(
                         r#"
-                        SELECT DISTINCT t.thread_id, t.provider, t.title, t.updated_at, t.source_kind, t.path, t.cwd,
-                                        t.message_count, t.user_message_count, t.assistant_message_count
-                        FROM messages_fts f
-                        JOIN threads t ON t.thread_id = f.thread_id
-                        WHERE messages_fts MATCH ?1
+                        SELECT t.thread_id, t.provider, t.title, t.updated_at, t.source_kind, t.path, t.cwd,
+                               t.message_count, t.user_message_count, t.assistant_message_count
+                        FROM threads t
+                        WHERE t.thread_id IN (
+                            SELECT m.thread_id FROM messages_fts f
+                            JOIN messages m ON m.id = f.rowid WHERE messages_fts MATCH ?1
+                        )
                         ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, t.thread_id DESC
                         LIMIT ?2
                         "#,
@@ -561,7 +569,7 @@ impl ThreadIndex {
                 SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
                        t.title, t.updated_at
                 FROM messages_fts f
-                JOIN messages m ON m.message_id = f.message_id
+                JOIN messages m ON m.id = f.rowid
                 JOIN threads t ON t.thread_id = m.thread_id
                 WHERE t.provider = ?1 AND messages_fts MATCH ?2
                 ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, m.ordinal ASC
@@ -577,7 +585,7 @@ impl ThreadIndex {
                 SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
                        t.title, t.updated_at
                 FROM messages_fts f
-                JOIN messages m ON m.message_id = f.message_id
+                JOIN messages m ON m.id = f.rowid
                 JOIN threads t ON t.thread_id = m.thread_id
                 WHERE messages_fts MATCH ?1
                 ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, m.ordinal ASC
@@ -801,15 +809,12 @@ mod tests {
             })
             .unwrap();
         assert_eq!(message_id, "new-thread:m1");
-        let old_fts_count = index
+        index
             .conn
-            .query_row(
-                "SELECT COUNT(*) FROM messages_fts WHERE thread_id = 'old-thread'",
-                [],
-                |row| row.get::<_, i64>(0),
+            .execute_batch(
+                "INSERT INTO messages_fts(messages_fts, rank) VALUES('integrity-check', 1)",
             )
             .unwrap();
-        assert_eq!(old_fts_count, 0);
     }
 
     #[test]

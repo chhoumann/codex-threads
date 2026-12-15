@@ -190,12 +190,55 @@ fn sync_keeps_fts_in_step_with_moves_replacements_and_deletions() {
     assert_eq!(cli(home, &["sync"], 0)["removed_threads"], 1);
 
     let conn = rusqlite::Connection::open(home.join(".codex-threads/index.sqlite")).unwrap();
-    let remaining: Vec<String> = conn
-        .prepare("SELECT text FROM messages_fts")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
+    conn.execute_batch("INSERT INTO messages_fts(messages_fts, rank) VALUES('integrity-check', 1)")
         .unwrap();
-    assert_eq!(remaining, ["turquoise"]);
+    assert_eq!(hits(home, "cobalt"), 0);
+    assert_eq!(hits(home, "turquoise"), 1);
+}
+
+#[test]
+fn first_open_reindexes_legacy_messages_without_the_archives() {
+    let home = tempdir().unwrap();
+    let dir = home.path().join(".codex-threads");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("index.sqlite");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE threads (
+            thread_id TEXT PRIMARY KEY, provider TEXT, title TEXT, updated_at TEXT,
+            source_kind TEXT, path TEXT UNIQUE, cwd TEXT, session_timestamp TEXT,
+            originator TEXT, source TEXT, cli_version TEXT, message_count INTEGER,
+            user_message_count INTEGER, assistant_message_count INTEGER,
+            file_size INTEGER, file_mtime_secs INTEGER
+         );
+         CREATE TABLE messages (
+            message_id TEXT PRIMARY KEY, thread_id TEXT REFERENCES threads ON DELETE CASCADE,
+            ordinal INTEGER, role TEXT, timestamp TEXT, text TEXT, preview TEXT
+         );
+         CREATE VIRTUAL TABLE messages_fts USING fts5(
+            message_id UNINDEXED, thread_id UNINDEXED, role UNINDEXED, title, text
+         );
+         INSERT INTO threads VALUES
+            ('one','codex','First',NULL,'live','p',NULL,'2026-03-01',NULL,NULL,NULL,1,1,0,1,1),
+            ('claude:two','claude','Second','2026-02-01','project','q',NULL,NULL,NULL,NULL,NULL,1,1,0,1,1);
+         INSERT INTO messages VALUES
+            ('one:m1','one',1,'user',NULL,'résumé','résumé'),
+            ('claude:two:m1','claude:two',1,'user',NULL,'other','other');
+         INSERT INTO messages_fts VALUES ('one:m1','one','user','First','résumé');",
+    ).unwrap();
+    let home = home.path();
+    assert_eq!(
+        hits(home, "second other"),
+        1,
+        "upgrade missed an unindexed message"
+    );
+    conn.execute_batch("VACUUM").unwrap();
+    assert_eq!(hits(home, "first resume"), 1);
+    let list = cli(home, &["threads", "list"], 0);
+    assert_eq!(list[0]["thread_id"], "one");
+    assert_eq!(list[1]["thread_id"], "claude:two");
+    assert_eq!(
+        cli(home, &["threads", "read", "one"], 0)["messages"][0]["text"],
+        "résumé"
+    );
 }
