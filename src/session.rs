@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
-use walkdir::WalkDir;
 
 use crate::model::{NormalizedMessage, ParsedThread, ThreadSummary};
 
@@ -20,7 +19,7 @@ pub struct SourceFile {
 
 pub fn read_session_index(codex_home: &Path) -> Result<HashMap<String, (String, Option<String>)>> {
     let index_path = codex_home.join("session_index.jsonl");
-    if !index_path.exists() {
+    if !index_path.try_exists()? {
         return Ok(HashMap::new());
     }
 
@@ -55,45 +54,80 @@ pub fn read_session_index(codex_home: &Path) -> Result<HashMap<String, (String, 
 
 pub fn scan_source_files(codex_home: &Path) -> Result<Vec<SourceFile>> {
     let mut files = Vec::new();
-    scan_root(&codex_home.join("sessions"), "live", &mut files)?;
     scan_root(
-        &codex_home.join("archived_sessions"),
-        "archived",
+        &codex_home.join("sessions"),
+        "codex",
+        "live",
+        None,
         &mut files,
     )?;
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    scan_root(
+        &codex_home.join("archived_sessions"),
+        "codex",
+        "archived",
+        None,
+        &mut files,
+    )?;
     Ok(files)
 }
 
-fn scan_root(root: &Path, source_kind: &'static str, files: &mut Vec<SourceFile>) -> Result<()> {
-    if !root.exists() {
-        return Ok(());
-    }
-
-    for entry in WalkDir::new(root)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_file())
-    {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-            continue;
+/// Visit regular files until the callback returns true, then return that path.
+/// Only the root is optional. A failed descent must abort pruning.
+pub fn walk_files(
+    root: &Path,
+    max_depth: Option<usize>,
+    mut visit: impl FnMut(&Path, usize) -> Result<bool>,
+) -> Result<Option<PathBuf>> {
+    match root.symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result.with_context(|| format!("failed to inspect {}", root.display()))?,
+    };
+    let mut pending = vec![(root.to_path_buf(), 1)];
+    while let Some((dir, depth)) = pending.pop() {
+        let context = || format!("failed to read {}", dir.display());
+        for entry in std::fs::read_dir(&dir).with_context(context)? {
+            let entry = entry.with_context(context)?;
+            let kind = entry.file_type().with_context(context)?;
+            if kind.is_dir() && max_depth.is_none_or(|max| depth < max) {
+                pending.push((entry.path(), depth + 1));
+            } else if kind.is_file() && visit(&entry.path(), depth)? {
+                return Ok(Some(entry.path()));
+            }
         }
-        let metadata = entry.metadata()?;
-        let modified = metadata.modified()?;
-        let mtime_secs = modified
+    }
+    Ok(None)
+}
+
+pub fn scan_root(
+    root: &Path,
+    provider: &'static str,
+    source_kind: &'static str,
+    exact_depth: Option<usize>,
+    files: &mut Vec<SourceFile>,
+) -> Result<()> {
+    walk_files(root, exact_depth, |path, depth| {
+        if exact_depth.is_some_and(|expected| depth != expected)
+            || path.extension().is_none_or(|ext| ext != "jsonl")
+        {
+            return Ok(false);
+        }
+        let metadata = path
+            .metadata()
+            .with_context(|| format!("failed to inspect {}", path.display()))?;
+        let mtime_secs = metadata
+            .modified()?
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs() as i64)
             .unwrap_or_default();
         files.push(SourceFile {
             path: path.to_path_buf(),
-            provider: "codex",
+            provider,
             source_kind,
             size: metadata.len(),
             mtime_secs,
         });
-    }
-
+        Ok(false)
+    })?;
     Ok(())
 }
 
@@ -442,26 +476,15 @@ pub fn locate_thread_file(
         (codex_home.join("sessions"), "live"),
         (codex_home.join("archived_sessions"), "archived"),
     ] {
-        if !root.exists() {
-            continue;
-        }
-        for entry in WalkDir::new(&root)
-            .into_iter()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_type().is_file())
-        {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let matches = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| name.contains(thread_id))
-                .unwrap_or(false);
-            if matches {
-                return Ok(Some((path.to_path_buf(), source_kind)));
-            }
+        let found = walk_files(&root, None, |path, _| {
+            Ok(path.extension().is_some_and(|ext| ext == "jsonl")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(thread_id)))
+        })?;
+        if let Some(path) = found {
+            return Ok(Some((path, source_kind)));
         }
     }
     Ok(None)

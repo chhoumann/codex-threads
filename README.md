@@ -38,7 +38,7 @@ codex-threads --json raw session <thread-id>
 
 ## JSON policy
 
-Under `--json`, the CLI writes JSON to stdout only.
+Under `--json`, the CLI writes JSON to stdout only. Command failures exit with status 1. Invalid arguments exit with status 2. Explicit help requests print text.
 
 - Success output is command-specific and stable for each command family.
 - Error output uses:
@@ -96,6 +96,7 @@ Examples:
 
 - This CLI is offline-only. It reads local session archives and does not require auth.
 - By default, commands use `--source all`, which includes both Codex and Claude Code when those homes exist. Use `--source codex` or `--source claude` to narrow sync, list, resolve, read, search, context, events, and raw-session commands.
+- `sync --rebuild` replaces only the selected sources. If scanning or parsing fails, the previous index stays intact.
 - The default homes are `~/.codex` and `~/.claude`. Override them with `--codex-home <PATH>` and `--claude-home <PATH>`.
 - Claude Code thread IDs are indexed as `claude:<session-id>` to avoid collisions with Codex IDs. Commands that read or resolve threads also accept the bare Claude session UUID when `--source claude` or `--source all` is active.
 - `threads read` returns a cleaned message view based on user and assistant messages.

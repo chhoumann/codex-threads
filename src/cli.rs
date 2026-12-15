@@ -75,7 +75,7 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct SyncArgs {
-    #[arg(long, help = "Rebuild the local index from scratch")]
+    #[arg(long, help = "Rebuild the index for the selected sources")]
     pub rebuild: bool,
 }
 
