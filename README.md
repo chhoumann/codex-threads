@@ -4,11 +4,50 @@
 
 ## Install
 
+### Homebrew (macOS and Linux)
+
+```bash
+brew install --cask chhoumann/tap/codex-threads
+```
+
+> Tagged `v*` releases automatically update `Casks/codex-threads.rb` in `chhoumann/homebrew-tap` when `HOMEBREW_TAP_GITHUB_TOKEN` is configured.
+
+### GitHub Releases
+
+Download the tarball for your platform from the [Releases](https://github.com/chhoumann/codex-threads/releases) page, verify it against `checksums.txt`, and place the binary on your `PATH`:
+
+| Platform | Archive |
+| --- | --- |
+| macOS (Apple Silicon) | `codex-threads-aarch64-apple-darwin.tar.gz` |
+| macOS (Intel) | `codex-threads-x86_64-apple-darwin.tar.gz` |
+| Linux (`x86_64`) | `codex-threads-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (`aarch64`) | `codex-threads-aarch64-unknown-linux-gnu.tar.gz` |
+
+```bash
+# Example for macOS Apple Silicon (replace target for Intel or Linux):
+curl -fsSLO https://github.com/chhoumann/codex-threads/releases/latest/download/codex-threads-aarch64-apple-darwin.tar.gz
+curl -fsSLO https://github.com/chhoumann/codex-threads/releases/latest/download/checksums.txt
+grep codex-threads-aarch64-apple-darwin.tar.gz checksums.txt | shasum -a 256 -c -
+tar -xzf codex-threads-aarch64-apple-darwin.tar.gz -C ~/.local/bin
+```
+
+On macOS, clear the quarantine attribute if downloaded via a browser:
+
+```bash
+xattr -dr com.apple.quarantine ~/.local/bin/codex-threads
+```
+
+### Cargo (from source)
+
+```bash
+cargo install --git https://github.com/chhoumann/codex-threads
+```
+
+Or from a local checkout (installs into `~/.local/bin`):
+
 ```bash
 make install-local
 ```
-
-That installs `codex-threads` into `~/.local/bin`.
 
 ## First run
 
@@ -38,7 +77,7 @@ codex-threads --json raw session <thread-id>
 
 ## JSON policy
 
-Under `--json`, the CLI writes JSON to stdout only. Command failures exit with status 1. Invalid arguments exit with status 2. Explicit help requests print text.
+Under `--json`, the CLI writes JSON to stdout only. Command failures exit with status 1. Invalid arguments exit with status 2. Explicit `--help` and `--version` requests print text and exit with status 0.
 
 - Success output is command-specific and stable for each command family.
 - Error output uses:
@@ -86,7 +125,8 @@ Examples:
         "preview": "Build a CLI..."
       },
       "thread_title": "Create CLI",
-      "thread_updated_at": "2026-04-11T00:00:00Z"
+      "thread_updated_at": "2026-04-11T00:00:00Z",
+      "snippet": "Build a CLI..."
     }
   ]
 }

@@ -242,3 +242,196 @@ fn first_open_reindexes_legacy_messages_without_the_archives() {
         "résumé"
     );
 }
+
+#[test]
+fn version_and_help_flags_work_cleanly() {
+    let version = Command::new(env!("CARGO_BIN_EXE_codex-threads"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(version.status.code(), Some(0));
+    assert!(version.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        format!("codex-threads {}", env!("CARGO_PKG_VERSION"))
+    );
+
+    let help = Command::new(env!("CARGO_BIN_EXE_codex-threads"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("Inspect local source directories"));
+    assert!(help_text.contains("Scan local archives"));
+    assert!(help_text.contains("Search messages and inspect surrounding context"));
+}
+
+#[test]
+fn plain_text_sync_prints_summary_and_read_does_not_create_index() {
+    let home = tempdir().unwrap();
+    let missing_read = cli(home.path(), &["threads", "read", "nonexistent"], 1);
+    assert_eq!(missing_read["error"]["code"], "not_found");
+    assert!(
+        !home.path().join(".codex-threads/index.sqlite").exists(),
+        "threads read created an empty index"
+    );
+
+    let missing_raw = cli(home.path(), &["raw", "session", "nonexistent"], 1);
+    assert_eq!(missing_raw["error"]["code"], "not_found");
+    assert!(
+        !home.path().join(".codex-threads/index.sqlite").exists(),
+        "raw session created an empty index"
+    );
+
+    let sync_out = Command::new(env!("CARGO_BIN_EXE_codex-threads"))
+        .env("HOME", home.path())
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_HOME")
+        .arg("sync")
+        .output()
+        .unwrap();
+    assert_eq!(sync_out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&sync_out.stdout);
+    assert!(
+        stdout.contains("synced 0 files"),
+        "expected plain-text sync summary, got: {stdout:?}"
+    );
+}
+
+#[test]
+fn empty_and_wildcard_queries_behave_safely() {
+    let home = indexed_home();
+    let home = home.path();
+
+    let empty_resolve = cli(home, &["threads", "resolve", ""], 0);
+    assert_eq!(empty_resolve["resolved"], false);
+    assert!(empty_resolve["resolved_thread_id"].is_null());
+    assert_eq!(empty_resolve["matches"].as_array().unwrap().len(), 0);
+
+    let blank_resolve = cli(home, &["threads", "resolve", "   "], 0);
+    assert_eq!(blank_resolve["matches"].as_array().unwrap().len(), 0);
+
+    let wildcard_resolve = cli(home, &["threads", "resolve", "%"], 0);
+    assert_eq!(wildcard_resolve["matches"].as_array().unwrap().len(), 0);
+
+    let empty_search = cli(home, &["messages", "search", ""], 0);
+    assert_eq!(empty_search["count"], 0);
+    assert_eq!(empty_search["hits"].as_array().unwrap().len(), 0);
+
+    let empty_read = cli(home, &["threads", "read", ""], 1);
+    assert_eq!(empty_read["error"]["code"], "not_found");
+}
+
+#[test]
+fn messages_context_includes_messages_before_ordinal_two_and_accepts_bare_claude_id() {
+    let home = tempdir().unwrap();
+    let claude = home.path().join(CLAUDE);
+    fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    fs::write(
+        &claude,
+        concat!(
+            r#"{"type":"user","message":{"role":"user","content":"first turn"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"second turn"}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":"third turn"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    cli(home.path(), &["sync"], 0);
+
+    // Default --before 3 exceeds ordinal 2; before must still include m1.
+    let ctx = cli(home.path(), &["messages", "context", "example:m2"], 0);
+    assert_eq!(ctx["anchor"]["message_id"], "claude:example:m2");
+    assert_eq!(ctx["before"].as_array().unwrap().len(), 1);
+    assert_eq!(ctx["before"][0]["message_id"], "claude:example:m1");
+    assert_eq!(ctx["after"].as_array().unwrap().len(), 1);
+    assert_eq!(ctx["after"][0]["message_id"], "claude:example:m3");
+}
+
+#[test]
+fn search_returns_match_snippet_for_huge_messages_and_reports_corrupted_line_numbers() {
+    let home = tempdir().unwrap();
+    let codex = home.path().join(CODEX);
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    let padding = "filler ".repeat(4000);
+    let huge_text = format!("{padding}needle_token_xyz in the middle {padding}");
+    let line1 = r#"{"type":"session_meta","payload":{"id":"codexid"}}"#;
+    let line2 = serde_json::json!({
+        "type": "response_item",
+        "payload": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": huge_text}]
+        }
+    });
+    fs::write(&codex, format!("{line1}\n{line2}\n")).unwrap();
+    cli(home.path(), &["sync"], 0);
+
+    let search = cli(home.path(), &["messages", "search", "needle_token_xyz"], 0);
+    assert_eq!(search["count"], 1);
+    let snippet = search["hits"][0]["snippet"].as_str().unwrap();
+    assert!(
+        snippet.contains("needle_token_xyz"),
+        "expected snippet to include match, got: {snippet}"
+    );
+    assert!(snippet.len() < 300, "snippet too long: {}", snippet.len());
+
+    // Append a corrupted JSONL line and verify line number + intact previous index.
+    fs::write(&codex, format!("{line1}\n{line2}\n{{\"broken\":\n")).unwrap();
+    let err = cli(home.path(), &["sync"], 1);
+    let msg = err["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("test.jsonl:3"), "expected line 3 in: {msg}");
+    assert_eq!(hits(home.path(), "needle_token_xyz"), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_follows_symlinks_and_avoids_symlink_cycles() {
+    use std::os::unix::fs::symlink;
+
+    let home = tempdir().unwrap();
+    let external = tempdir().unwrap();
+
+    let ext_codex_dir = external.path().join("ext_codex");
+    fs::create_dir_all(&ext_codex_dir).unwrap();
+    fs::write(
+        ext_codex_dir.join("sym-thread.jsonl"),
+        concat!(
+            r#"{"type":"session_meta","payload":{"id":"sym-codex"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"emerald symlink"}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let sessions_root = home.path().join(".codex/sessions");
+    fs::create_dir_all(&sessions_root).unwrap();
+    symlink(&ext_codex_dir, sessions_root.join("linked")).unwrap();
+    // Self-referential cycle and dangling symlink should not loop or fail sync.
+    symlink(&sessions_root, sessions_root.join("loop")).unwrap();
+    symlink(
+        external.path().join("does-not-exist.jsonl"),
+        sessions_root.join("dangling.jsonl"),
+    )
+    .unwrap();
+
+    let ext_claude_dir = external.path().join("ext_claude");
+    fs::create_dir_all(&ext_claude_dir).unwrap();
+    fs::write(
+        ext_claude_dir.join("sym-claude.jsonl"),
+        r#"{"type":"user","message":{"role":"user","content":"sapphire symlink"}}"#,
+    )
+    .unwrap();
+    let claude_projects = home.path().join(".claude/projects");
+    fs::create_dir_all(&claude_projects).unwrap();
+    symlink(&ext_claude_dir, claude_projects.join("linked-proj")).unwrap();
+
+    let report = cli(home.path(), &["sync"], 0);
+    assert_eq!(report["indexed_threads"], 2);
+    assert_eq!(hits(home.path(), "emerald"), 1);
+    assert_eq!(hits(home.path(), "sapphire"), 1);
+}

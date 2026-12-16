@@ -5,7 +5,9 @@ on:
     tags: ['v*']
   workflow_dispatch:
   pull_request:
-    paths: ['.github/workflows/release.yml']
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/render-homebrew-cask.sh'
 
 permissions:
   contents: read
@@ -39,6 +41,15 @@ jobs:
         run: |
           cargo build --locked --release --target "$TARGET"
           dir="target/$TARGET/release"
+          version_output="$("$dir/codex-threads" --version)"
+          echo "$version_output"
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            expected="codex-threads ${GITHUB_REF_NAME#v}"
+            if [[ "$version_output" != "$expected" ]]; then
+              echo "Version mismatch: binary reported '$version_output', expected '$expected'" >&2
+              exit 1
+            fi
+          fi
           HOME="$RUNNER_TEMP" "$dir/codex-threads" --json doctor
           tar -czf "codex-threads-$TARGET.tar.gz" -C "$dir" codex-threads
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -50,21 +61,39 @@ jobs:
   checksums:
     needs: build
     runs-on: ubuntu-24.04
-    permissions: {}
+    permissions:
+      contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: codex-threads-*
           merge-multiple: true
-      - run: |
+      - name: Generate checksums and render Homebrew cask
+        run: |
           sha256sum codex-threads-*.tar.gz > checksums.txt
           cat checksums.txt
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            cask_version="${GITHUB_REF_NAME#v}"
+          else
+            cask_version="$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          fi
+          ./scripts/render-homebrew-cask.sh "$cask_version" checksums.txt codex-threads.rb
+          ruby -c codex-threads.rb
+          cat codex-threads.rb
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
           path: |
             codex-threads-*.tar.gz
             checksums.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homebrew-cask
+          path: codex-threads.rb
           if-no-files-found: error
 
   publish:
@@ -84,3 +113,52 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes codex-threads-*.tar.gz checksums.txt
+
+  homebrew:
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v')
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: homebrew-cask
+      - name: Publish cask to chhoumann/homebrew-tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          TAP_REPO: chhoumann/homebrew-tap
+          CASK_PATH: Casks/codex-threads.rb
+        run: |
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::notice::HOMEBREW_TAP_GITHUB_TOKEN is not set; skipping ${TAP_REPO} update."
+            exit 0
+          fi
+          ruby -c codex-threads.rb
+          content_b64="$(base64 -w0 codex-threads.rb)"
+          set +e
+          existing_json="$(gh api "repos/${TAP_REPO}/contents/${CASK_PATH}" 2>&1)"
+          rc=$?
+          set -e
+          existing_sha=""
+          if [[ "$rc" -eq 0 ]]; then
+            existing_sha="$(printf '%s' "$existing_json" | jq -r '.sha')"
+            existing_content="$(printf '%s' "$existing_json" | jq -r '.content' | tr -d '\n')"
+            if [[ "$existing_content" == "$content_b64" ]]; then
+              echo "Cask ${CASK_PATH} is already up to date for ${GITHUB_REF_NAME}."
+              exit 0
+            fi
+          elif [[ "$existing_json" != *"HTTP 404"* ]]; then
+            echo "$existing_json" >&2
+            exit "$rc"
+          fi
+          args=(
+            --method PUT
+            "repos/${TAP_REPO}/contents/${CASK_PATH}"
+            -f "message=Brew cask update for codex-threads version ${GITHUB_REF_NAME}"
+            -f "content=${content_b64}"
+          )
+          if [[ -n "$existing_sha" ]]; then
+            args+=(-f "sha=${existing_sha}")
+          fi
+          gh api "${args[@]}" >/dev/null
+          echo "Published ${CASK_PATH} to ${TAP_REPO} for ${GITHUB_REF_NAME}."
