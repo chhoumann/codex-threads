@@ -29,6 +29,7 @@ impl SourceSelection {
 
 #[derive(Debug, Parser)]
 #[command(name = "codex-threads")]
+#[command(version)]
 #[command(about = "Search and read local Codex and Claude Code thread archives")]
 pub struct Cli {
     #[arg(long, global = true, help = "Emit machine-readable JSON")]
@@ -65,11 +66,17 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Inspect local source directories and index status
     Doctor,
+    /// Scan local archives and update the SQLite search index
     Sync(SyncArgs),
+    /// List, resolve, and read indexed threads
     Threads(ThreadsCommand),
+    /// Search messages and inspect surrounding context
     Messages(MessagesCommand),
+    /// Read raw JSONL events from a thread archive
     Events(EventsCommand),
+    /// Inspect unprocessed session archive records
     Raw(RawCommand),
 }
 
@@ -87,8 +94,11 @@ pub struct ThreadsCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ThreadsSubcommand {
+    /// List indexed threads ordered by most recently updated
     List(ListArgs),
+    /// Resolve a thread ID, title fragment, or topic to matching threads
     Resolve(ResolveArgs),
+    /// Read cleaned user and assistant messages for a thread
     Read(ReadThreadArgs),
 }
 
@@ -100,7 +110,9 @@ pub struct MessagesCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum MessagesSubcommand {
+    /// Full-text search across indexed thread titles and messages
     Search(SearchArgs),
+    /// Show messages before and after an anchor message ID
     Context(ContextArgs),
 }
 
@@ -112,6 +124,7 @@ pub struct EventsCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum EventsSubcommand {
+    /// Read the most recent JSONL events from a thread archive
     Read(ReadEventsArgs),
 }
 
@@ -123,6 +136,7 @@ pub struct RawCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum RawSubcommand {
+    /// Dump raw JSONL records from a thread archive
     Session(RawSessionArgs),
 }
 
@@ -138,6 +152,7 @@ pub struct ListArgs {
 
 #[derive(Debug, Args)]
 pub struct ResolveArgs {
+    #[arg(help = "Thread ID, title fragment, or search keywords")]
     pub query: String,
 
     #[arg(
@@ -150,11 +165,13 @@ pub struct ResolveArgs {
 
 #[derive(Debug, Args)]
 pub struct ReadThreadArgs {
+    #[arg(help = "Thread ID (or bare Claude session UUID)")]
     pub thread_id: String,
 }
 
 #[derive(Debug, Args)]
 pub struct SearchArgs {
+    #[arg(help = "Search query terms")]
     pub query: String,
 
     #[arg(
@@ -167,6 +184,7 @@ pub struct SearchArgs {
 
 #[derive(Debug, Args)]
 pub struct ContextArgs {
+    #[arg(help = "Anchor message ID (for example <thread-id>:m4)")]
     pub message_id: String,
 
     #[arg(
@@ -186,6 +204,7 @@ pub struct ContextArgs {
 
 #[derive(Debug, Args)]
 pub struct ReadEventsArgs {
+    #[arg(help = "Thread ID (or bare Claude session UUID)")]
     pub thread_id: String,
 
     #[arg(
@@ -198,6 +217,7 @@ pub struct ReadEventsArgs {
 
 #[derive(Debug, Args)]
 pub struct RawSessionArgs {
+    #[arg(help = "Thread ID (or bare Claude session UUID)")]
     pub thread_id: String,
 
     #[arg(long, help = "Return only the most recent N raw records")]

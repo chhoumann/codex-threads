@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -28,13 +28,14 @@ pub fn read_session_index(codex_home: &Path) -> Result<HashMap<String, (String, 
     let reader = BufReader::new(file);
     let mut titles = HashMap::new();
 
-    for line in reader.lines() {
+    for (idx, line) in reader.lines().enumerate() {
+        let line_number = idx + 1;
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         let value: Value = serde_json::from_str(&line)
-            .with_context(|| format!("failed to parse {}", index_path.display()))?;
+            .with_context(|| format!("failed to parse {}:{}", index_path.display(), line_number))?;
         if let Some(id) = value.get("id").and_then(Value::as_str) {
             let title = value
                 .get("thread_name")
@@ -71,8 +72,9 @@ pub fn scan_source_files(codex_home: &Path) -> Result<Vec<SourceFile>> {
     Ok(files)
 }
 
-/// Visit regular files until the callback returns true, then return that path.
-/// Only the root is optional. A failed descent must abort pruning.
+/// Visit regular files (following symlinks with cycle detection) until the
+/// callback returns true, then return that path. Only the root is optional.
+/// A failed descent must abort pruning.
 pub fn walk_files(
     root: &Path,
     max_depth: Option<usize>,
@@ -82,16 +84,44 @@ pub fn walk_files(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         result => result.with_context(|| format!("failed to inspect {}", root.display()))?,
     };
+    let mut visited_dirs = HashSet::new();
+    if let Ok(canonical_root) = std::fs::canonicalize(root) {
+        visited_dirs.insert(canonical_root);
+    }
     let mut pending = vec![(root.to_path_buf(), 1)];
     while let Some((dir, depth)) = pending.pop() {
         let context = || format!("failed to read {}", dir.display());
         for entry in std::fs::read_dir(&dir).with_context(context)? {
             let entry = entry.with_context(context)?;
+            let path = entry.path();
             let kind = entry.file_type().with_context(context)?;
-            if kind.is_dir() && max_depth.is_none_or(|max| depth < max) {
-                pending.push((entry.path(), depth + 1));
-            } else if kind.is_file() && visit(&entry.path(), depth)? {
-                return Ok(Some(entry.path()));
+            let (is_dir, is_file) = if kind.is_symlink() {
+                match std::fs::metadata(&path) {
+                    Ok(meta) => (meta.is_dir(), meta.is_file()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("failed to inspect {}", path.display()));
+                    }
+                }
+            } else {
+                (kind.is_dir(), kind.is_file())
+            };
+            if is_dir && max_depth.is_none_or(|max| depth < max) {
+                match std::fs::canonicalize(&path) {
+                    Ok(canonical) => {
+                        if !visited_dirs.insert(canonical) {
+                            continue;
+                        }
+                    }
+                    Err(err) if kind.is_symlink() && err.kind() == std::io::ErrorKind::NotFound => {
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+                pending.push((path, depth + 1));
+            } else if is_file && visit(&path, depth)? {
+                return Ok(Some(path));
             }
         }
     }
@@ -148,13 +178,14 @@ pub fn parse_thread_file(
     let mut first_user_text = None;
     let mut messages = Vec::new();
 
-    for line in reader.lines() {
+    for (idx, line) in reader.lines().enumerate() {
+        let line_number = idx + 1;
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         let value: Value = serde_json::from_str(&line)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
+            .with_context(|| format!("failed to parse {}:{}", path.display(), line_number))?;
         let record_type = value
             .get("type")
             .and_then(Value::as_str)
@@ -346,7 +377,7 @@ fn clean_message_text(text: &str) -> String {
     collapse_blank_lines(&cleaned).trim().to_string()
 }
 
-fn collapse_blank_lines(text: &str) -> String {
+pub fn collapse_blank_lines(text: &str) -> String {
     let mut out = String::new();
     let mut previous_blank = false;
 
@@ -416,16 +447,23 @@ fn infer_title(text: Option<&str>) -> Option<String> {
     None
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
+pub fn truncate(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
     }
-    let mut truncated = text
-        .chars()
-        .take(max_chars.saturating_sub(1))
-        .collect::<String>();
-    truncated.push('…');
-    truncated
+    let mut chars = text.chars();
+    let mut prefix: String = chars.by_ref().take(max_chars.saturating_sub(1)).collect();
+    match chars.next() {
+        None => text.to_string(),
+        Some(last) if chars.next().is_none() => {
+            prefix.push(last);
+            prefix
+        }
+        Some(_) => {
+            prefix.push('…');
+            prefix
+        }
+    }
 }
 
 pub fn summarize_thread(parsed: &ParsedThread) -> ThreadSummary {
@@ -457,21 +495,27 @@ pub fn summarize_thread(parsed: &ParsedThread) -> ThreadSummary {
 pub fn load_raw_records(path: &Path) -> Result<Vec<Value>> {
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let reader = BufReader::new(file);
-    reader
-        .lines()
-        .map(|line| -> Result<Value> {
-            let line = line?;
-            let value: Value = serde_json::from_str(&line)
-                .with_context(|| format!("failed to parse {}", path.display()))?;
-            Ok(value)
-        })
-        .collect()
+    let mut records = Vec::new();
+    for (idx, line) in reader.lines().enumerate() {
+        let line_number = idx + 1;
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(&line)
+            .with_context(|| format!("failed to parse {}:{}", path.display(), line_number))?;
+        records.push(value);
+    }
+    Ok(records)
 }
 
 pub fn locate_thread_file(
     codex_home: &Path,
     thread_id: &str,
 ) -> Result<Option<(PathBuf, &'static str)>> {
+    if thread_id.trim().is_empty() {
+        return Ok(None);
+    }
     for (root, source_kind) in [
         (codex_home.join("sessions"), "live"),
         (codex_home.join("archived_sessions"), "archived"),
@@ -494,12 +538,40 @@ pub fn locate_thread_file(
 mod tests {
     use tempfile::tempdir;
 
-    use super::{clean_message_text, infer_title, parse_thread_file, preview_text};
+    use super::{
+        clean_message_text, infer_title, load_raw_records, parse_thread_file, preview_text,
+        truncate,
+    };
 
     #[test]
     fn preview_uses_first_non_empty_line() {
         let preview = preview_text("\n\nhello\nworld");
         assert_eq!(preview, "hello");
+    }
+
+    #[test]
+    fn truncate_handles_exact_and_long_unicode_strings() {
+        assert_eq!(truncate("hello", 5), "hello");
+        assert_eq!(truncate("hello!", 5), "hell…");
+        assert_eq!(truncate("héllo🌍!", 6), "héllo…");
+        assert_eq!(truncate("abc", 0), "");
+    }
+
+    #[test]
+    fn load_raw_records_skips_blank_lines_and_reports_line_number_on_error() {
+        let tempdir = tempdir().unwrap();
+        let valid_path = tempdir.path().join("valid.jsonl");
+        std::fs::write(&valid_path, "\n{\"a\":1}\n   \n{\"b\":2}\n").unwrap();
+        let records = load_raw_records(&valid_path).unwrap();
+        assert_eq!(records.len(), 2);
+
+        let broken_path = tempdir.path().join("broken.jsonl");
+        std::fs::write(&broken_path, "{\"a\":1}\n{not json\n").unwrap();
+        let err = load_raw_records(&broken_path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("broken.jsonl:2"),
+            "unexpected error: {err:#}"
+        );
     }
 
     #[test]

@@ -57,7 +57,10 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
             let report = doctor(&paths)?;
             print_output(&cli, &report, Some(render_doctor(&report)))
         }
-        Command::Sync(args) => print_output(&cli, &sync(&paths, args.rebuild)?, None),
+        Command::Sync(args) => {
+            let report = sync(&paths, args.rebuild)?;
+            print_output(&cli, &report, Some(render_sync(&report)))
+        }
         Command::Threads(command) => match &command.command {
             ThreadsSubcommand::List(args) => {
                 let index = open_index(&paths)?;
@@ -86,19 +89,19 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
             }
             MessagesSubcommand::Context(args) => {
                 let index = open_index(&paths)?;
-                let report = index
-                    .message_context(
-                        paths.source.provider_filter(),
-                        &args.message_id,
-                        args.before,
-                        args.after,
-                    )?
-                    .ok_or_else(|| {
-                        CliError::new(
-                            "not_found",
-                            format!("message not found: {}", args.message_id),
-                        )
-                    })?;
+                let report = resolve_message_context(
+                    &index,
+                    paths.source,
+                    &args.message_id,
+                    args.before,
+                    args.after,
+                )?
+                .ok_or_else(|| {
+                    CliError::new(
+                        "not_found",
+                        format!("message not found: {}", args.message_id),
+                    )
+                })?;
                 print_output(&cli, &report, Some(render_context(&report)))
             }
         },
@@ -312,7 +315,16 @@ fn resolve_thread_report(
     query: &str,
     limit: usize,
 ) -> Result<ResolveReport> {
-    for candidate in thread_id_candidates(source, query) {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(ResolveReport {
+            query: query.to_string(),
+            resolved: false,
+            resolved_thread_id: None,
+            matches: Vec::new(),
+        });
+    }
+    for candidate in thread_id_candidates(source, trimmed) {
         if let Some(summary) = index.get_thread(source.provider_filter(), &candidate)? {
             return Ok(ResolveReport {
                 query: query.to_string(),
@@ -325,15 +337,41 @@ fn resolve_thread_report(
     index.resolve_threads(source.provider_filter(), query, limit)
 }
 
+fn resolve_message_context(
+    index: &ThreadIndex,
+    source: SourceSelection,
+    message_id: &str,
+    before: usize,
+    after: usize,
+) -> Result<Option<MessageContextReport>> {
+    for candidate in message_id_candidates(source, message_id) {
+        if let Some(report) =
+            index.message_context(source.provider_filter(), &candidate, before, after)?
+        {
+            return Ok(Some(report));
+        }
+    }
+    Ok(None)
+}
+
 fn read_thread_report(paths: &AppPaths, thread_id: &str) -> Result<ThreadReadReport, CliError> {
-    let index = ThreadIndex::open(&paths.index_path)?;
-    for candidate in thread_id_candidates(paths.source, thread_id) {
-        if let Some(report) = index.read_thread(paths.source.provider_filter(), &candidate)? {
-            return Ok(report);
+    let trimmed = thread_id.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::new(
+            "not_found",
+            format!("thread not found: {thread_id}"),
+        ));
+    }
+    if paths.index_path.try_exists().map_err(anyhow::Error::from)? {
+        let index = ThreadIndex::open(&paths.index_path)?;
+        for candidate in thread_id_candidates(paths.source, trimmed) {
+            if let Some(report) = index.read_thread(paths.source.provider_filter(), &candidate)? {
+                return Ok(report);
+            }
         }
     }
 
-    let parsed = locate_and_parse_thread(paths, thread_id)?
+    let parsed = locate_and_parse_thread(paths, trimmed)?
         .ok_or_else(|| CliError::new("not_found", format!("thread not found: {thread_id}")))?;
     Ok(ThreadReadReport {
         thread: summarize_thread(&parsed),
@@ -405,13 +443,25 @@ fn locate_and_parse_thread(
 }
 
 fn thread_path(paths: &AppPaths, thread_id: &str) -> Result<PathBuf, CliError> {
-    let index = ThreadIndex::open(&paths.index_path)?;
-    for candidate in thread_id_candidates(paths.source, thread_id) {
-        if let Some(thread) = index.get_thread(paths.source.provider_filter(), &candidate)? {
-            return Ok(PathBuf::from(thread.path));
+    let trimmed = thread_id.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::new(
+            "not_found",
+            format!("thread not found: {thread_id}"),
+        ));
+    }
+    if paths.index_path.try_exists().map_err(anyhow::Error::from)? {
+        let index = ThreadIndex::open(&paths.index_path)?;
+        for candidate in thread_id_candidates(paths.source, trimmed) {
+            if let Some(thread) = index.get_thread(paths.source.provider_filter(), &candidate)? {
+                let path = PathBuf::from(thread.path);
+                if path.try_exists().map_err(anyhow::Error::from)? {
+                    return Ok(path);
+                }
+            }
         }
     }
-    locate_thread_path(paths, thread_id)?
+    locate_thread_path(paths, trimmed)?
         .ok_or_else(|| CliError::new("not_found", format!("thread not found: {thread_id}")))
 }
 
@@ -436,6 +486,14 @@ fn thread_id_candidates(source: SourceSelection, thread_id: &str) -> Vec<String>
     let mut candidates = vec![thread_id.to_string()];
     if source.providers().contains(&"claude") {
         candidates.push(format!("claude:{thread_id}"));
+    }
+    candidates
+}
+
+fn message_id_candidates(source: SourceSelection, message_id: &str) -> Vec<String> {
+    let mut candidates = vec![message_id.to_string()];
+    if !message_id.starts_with("claude:") && source.providers().contains(&"claude") {
+        candidates.push(format!("claude:{message_id}"));
     }
     candidates
 }
@@ -484,7 +542,7 @@ pub fn print_error(json: bool, error: CliError) {
 
 fn render_doctor(report: &DoctorReport) -> String {
     format!(
-        "codex-threads {}\nmode: {}\nsource: {}\ncodex home: {}\nclaude home: {}\nindex: {} ({}, {} messages)\nlast sync: {}",
+        "codex-threads {}\nmode: {}\nsource: {}\ncodex home: {}\nclaude home: {}\nindex: {} ({} threads, {} messages)\nlast sync: {}",
         report.version,
         report.mode,
         report.source,
@@ -494,6 +552,18 @@ fn render_doctor(report: &DoctorReport) -> String {
         report.index.thread_count,
         report.index.message_count,
         report.index.last_sync.as_deref().unwrap_or("never"),
+    )
+}
+
+fn render_sync(report: &SyncReport) -> String {
+    format!(
+        "synced {} files: {} updated ({} messages), {} skipped, {} removed\nindex: {}",
+        report.scanned_files,
+        report.updated_threads,
+        report.indexed_messages,
+        report.skipped_threads,
+        report.removed_threads,
+        report.index_path,
     )
 }
 
@@ -542,7 +612,13 @@ fn render_thread(report: &ThreadReadReport) -> String {
         report.thread.thread_id, report.thread.provider, report.thread.title
     )];
     for message in &report.messages {
-        lines.push(format!("\n[{}] {}", message.role, message.preview));
+        match message.timestamp.as_deref() {
+            Some(ts) => lines.push(format!(
+                "\n{} [{}] {}",
+                message.message_id, message.role, ts
+            )),
+            None => lines.push(format!("\n{} [{}]", message.message_id, message.role)),
+        }
         lines.push(message.text.clone());
     }
     lines.join("\n")
@@ -558,7 +634,7 @@ fn render_search(report: &MessageSearchReport) -> String {
         .map(|hit| {
             format!(
                 "{}  {}  [{}] {}",
-                hit.message.message_id, hit.thread_title, hit.message.role, hit.message.preview
+                hit.message.message_id, hit.thread_title, hit.message.role, hit.snippet
             )
         })
         .collect::<Vec<_>>()
@@ -576,27 +652,50 @@ fn render_context(report: &MessageContextReport) -> String {
         .chain(std::iter::once(&report.anchor))
         .chain(report.after.iter())
     {
-        lines.push(format!(
-            "\n{} [{}] {}",
-            message.message_id, message.role, message.preview
-        ));
+        let marker = if message.message_id == report.anchor.message_id {
+            ">"
+        } else {
+            " "
+        };
+        match message.timestamp.as_deref() {
+            Some(ts) => lines.push(format!(
+                "\n{marker} {} [{}] {}",
+                message.message_id, message.role, ts
+            )),
+            None => lines.push(format!(
+                "\n{marker} {} [{}]",
+                message.message_id, message.role
+            )),
+        }
         lines.push(message.text.clone());
     }
     lines.join("\n")
 }
 
 fn render_events(report: &EventsReport) -> String {
-    format!(
+    let mut lines = vec![format!(
         "{}\npath: {}\nevents: {}",
         report.thread_id, report.path, report.count
-    )
+    )];
+    for event in &report.events {
+        if let Ok(serialized) = serde_json::to_string(event) {
+            lines.push(serialized);
+        }
+    }
+    lines.join("\n")
 }
 
 fn render_raw_session(report: &RawSessionReport) -> String {
-    format!(
+    let mut lines = vec![format!(
         "{}\npath: {}\nrecords: {}",
         report.thread_id, report.path, report.count
-    )
+    )];
+    for record in &report.records {
+        if let Ok(serialized) = serde_json::to_string(record) {
+            lines.push(serialized);
+        }
+    }
+    lines.join("\n")
 }
 
 fn iso_timestamp() -> String {

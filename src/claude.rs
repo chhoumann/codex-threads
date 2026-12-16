@@ -7,7 +7,9 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
 use crate::model::{NormalizedMessage, ParsedThread};
-use crate::session::{SourceFile, preview_text, scan_root, walk_files};
+use crate::session::{
+    SourceFile, collapse_blank_lines, preview_text, scan_root, truncate, walk_files,
+};
 
 #[derive(Debug, Clone)]
 pub struct ClaudeSessionIndexEntry {
@@ -101,13 +103,14 @@ pub fn parse_claude_thread_file(
     let mut messages: Vec<NormalizedMessage> = Vec::new();
     let mut last_assistant_record_id: Option<String> = None;
 
-    for line in reader.lines() {
+    for (idx, line) in reader.lines().enumerate() {
+        let line_number = idx + 1;
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         let value: Value = serde_json::from_str(&line)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
+            .with_context(|| format!("failed to parse {}:{}", path.display(), line_number))?;
         let record_type = value
             .get("type")
             .and_then(Value::as_str)
@@ -232,6 +235,9 @@ pub fn parse_claude_thread_file(
 
 pub fn locate_claude_thread_file(claude_home: &Path, thread_id: &str) -> Result<Option<PathBuf>> {
     let needle = thread_id.strip_prefix("claude:").unwrap_or(thread_id);
+    if needle.trim().is_empty() {
+        return Ok(None);
+    }
     let projects = claude_home.join("projects");
     walk_files(&projects, Some(2), |path, depth| {
         Ok(depth == 2
@@ -303,7 +309,7 @@ fn clean_claude_message_text(text: &str) -> String {
     if is_claude_scaffolding(trimmed) {
         return String::new();
     }
-    collapse_blank_lines(trimmed)
+    collapse_blank_lines(trimmed).trim().to_string()
 }
 
 fn is_claude_scaffolding(text: &str) -> bool {
@@ -330,43 +336,6 @@ fn infer_title(text: Option<&str>) -> Option<String> {
         return Some(truncate(line, 80));
     }
     None
-}
-
-fn collapse_blank_lines(text: &str) -> String {
-    let mut out = String::new();
-    let mut previous_blank = false;
-
-    for line in text.lines() {
-        let is_blank = line.trim().is_empty();
-        if is_blank {
-            if previous_blank {
-                continue;
-            }
-            previous_blank = true;
-            out.push('\n');
-            continue;
-        }
-
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(line.trim_end());
-        previous_blank = false;
-    }
-
-    out.trim().to_string()
-}
-
-fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut truncated = text
-        .chars()
-        .take(max_chars.saturating_sub(1))
-        .collect::<String>();
-    truncated.push('…');
-    truncated
 }
 
 fn first_non_empty<'a>(items: impl IntoIterator<Item = Option<&'a str>>) -> Option<&'a str> {

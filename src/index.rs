@@ -372,7 +372,7 @@ impl ThreadIndex {
                 LIMIT ?2
                 "#,
             )?;
-            map_thread_rows(&mut stmt, params![provider, limit as i64])
+            map_thread_rows(&mut stmt, params![provider, clamp_limit(limit)])
         } else {
             let mut stmt = self.conn.prepare(
                 r#"
@@ -383,7 +383,7 @@ impl ThreadIndex {
                 LIMIT ?1
                 "#,
             )?;
-            map_thread_rows(&mut stmt, params![limit as i64])
+            map_thread_rows(&mut stmt, params![clamp_limit(limit)])
         }
     }
 
@@ -393,7 +393,17 @@ impl ThreadIndex {
         query: &str,
         limit: usize,
     ) -> Result<ResolveReport> {
-        if let Some(summary) = self.get_thread(provider_filter, query)? {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(ResolveReport {
+                query: query.to_string(),
+                resolved: false,
+                resolved_thread_id: None,
+                matches: Vec::new(),
+            });
+        }
+
+        if let Some(summary) = self.get_thread(provider_filter, trimmed)? {
             return Ok(ResolveReport {
                 query: query.to_string(),
                 resolved: true,
@@ -402,35 +412,36 @@ impl ThreadIndex {
             });
         }
 
-        let like = format!("%{}%", query.to_lowercase());
+        let like = format!("%{}%", escape_like_pattern(&trimmed.to_lowercase()));
+        let limit_i64 = clamp_limit(limit);
         let mut matches = if let Some(provider) = provider_filter {
             let mut stmt = self.conn.prepare(
                 r#"
                 SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
                        message_count, user_message_count, assistant_message_count
                 FROM threads
-                WHERE provider = ?1 AND LOWER(title) LIKE ?2
+                WHERE provider = ?1 AND LOWER(title) LIKE ?2 ESCAPE '\'
                 ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
                 LIMIT ?3
                 "#,
             )?;
-            map_thread_rows(&mut stmt, params![provider, like, limit as i64])?
+            map_thread_rows(&mut stmt, params![provider, like, limit_i64])?
         } else {
             let mut stmt = self.conn.prepare(
                 r#"
                 SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
                        message_count, user_message_count, assistant_message_count
                 FROM threads
-                WHERE LOWER(title) LIKE ?1
+                WHERE LOWER(title) LIKE ?1 ESCAPE '\'
                 ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
                 LIMIT ?2
                 "#,
             )?;
-            map_thread_rows(&mut stmt, params![like, limit as i64])?
+            map_thread_rows(&mut stmt, params![like, limit_i64])?
         };
 
         if matches.is_empty() {
-            let query_expr = build_match_query(query);
+            let query_expr = build_match_query(trimmed);
             if let Some(query_expr) = query_expr {
                 matches = if let Some(provider) = provider_filter {
                     let mut stmt = self.conn.prepare(
@@ -446,7 +457,7 @@ impl ThreadIndex {
                         LIMIT ?3
                         "#,
                     )?;
-                    map_thread_rows(&mut stmt, params![provider, query_expr, limit as i64])?
+                    map_thread_rows(&mut stmt, params![provider, query_expr, limit_i64])?
                 } else {
                     let mut stmt = self.conn.prepare(
                         r#"
@@ -461,7 +472,7 @@ impl ThreadIndex {
                         LIMIT ?2
                         "#,
                     )?;
-                    map_thread_rows(&mut stmt, params![query_expr, limit as i64])?
+                    map_thread_rows(&mut stmt, params![query_expr, limit_i64])?
                 };
             }
         }
@@ -563,6 +574,7 @@ impl ThreadIndex {
             });
         };
 
+        let limit_i64 = clamp_limit(limit);
         let hits = if let Some(provider) = provider_filter {
             let mut stmt = self.conn.prepare(
                 r#"
@@ -576,8 +588,9 @@ impl ThreadIndex {
                 LIMIT ?3
                 "#,
             )?;
-            let rows =
-                stmt.query_map(params![provider, query_expr, limit as i64], map_search_hit)?;
+            let rows = stmt.query_map(params![provider, query_expr, limit_i64], |row| {
+                map_search_hit(row, query)
+            })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             let mut stmt = self.conn.prepare(
@@ -592,7 +605,9 @@ impl ThreadIndex {
                 LIMIT ?2
                 "#,
             )?;
-            let rows = stmt.query_map(params![query_expr, limit as i64], map_search_hit)?;
+            let rows = stmt.query_map(params![query_expr, limit_i64], |row| {
+                map_search_hit(row, query)
+            })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
@@ -644,16 +659,24 @@ impl ThreadIndex {
             .get_thread(provider_filter, &anchor.thread_id)?
             .ok_or_else(|| anyhow!("missing thread for {}", anchor.thread_id))?;
 
-        let before_messages = self.ordinal_slice(
-            &anchor.thread_id,
-            anchor.ordinal.saturating_sub(before),
-            anchor.ordinal.saturating_sub(1),
-        )?;
-        let after_messages = self.ordinal_slice(
-            &anchor.thread_id,
-            anchor.ordinal + 1,
-            anchor.ordinal + after,
-        )?;
+        let before_messages = if before == 0 || anchor.ordinal <= 1 {
+            Vec::new()
+        } else {
+            self.ordinal_slice(
+                &anchor.thread_id,
+                anchor.ordinal.saturating_sub(before).max(1),
+                anchor.ordinal - 1,
+            )?
+        };
+        let after_messages = if after == 0 {
+            Vec::new()
+        } else {
+            self.ordinal_slice(
+                &anchor.thread_id,
+                anchor.ordinal.saturating_add(1),
+                anchor.ordinal.saturating_add(after),
+            )?
+        };
 
         Ok(Some(MessageContextReport {
             anchor,
@@ -680,33 +703,150 @@ impl ThreadIndex {
             ORDER BY ordinal ASC
             "#,
         )?;
-        let rows = stmt.query_map(params![thread_id, start as i64, end as i64], |row| {
-            Ok(NormalizedMessage {
-                message_id: row.get(0)?,
-                thread_id: row.get(1)?,
-                ordinal: row.get::<_, i64>(2)? as usize,
-                role: row.get(3)?,
-                timestamp: row.get(4)?,
-                text: row.get(5)?,
-                preview: row.get(6)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![thread_id, clamp_limit(start), clamp_limit(end)],
+            |row| {
+                Ok(NormalizedMessage {
+                    message_id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    ordinal: row.get::<_, i64>(2)? as usize,
+                    role: row.get(3)?,
+                    timestamp: row.get(4)?,
+                    text: row.get(5)?,
+                    preview: row.get(6)?,
+                })
+            },
+        )?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
 }
 
-fn build_match_query(query: &str) -> Option<String> {
-    let tokens = query
+fn clamp_limit(limit: usize) -> i64 {
+    limit.min(i64::MAX as usize) as i64
+}
+
+fn escape_like_pattern(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn query_tokens(query: &str) -> Vec<String> {
+    query
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|token| !token.is_empty())
-        .map(|token| format!("\"{}\"", token.to_lowercase()))
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn build_match_query(query: &str) -> Option<String> {
+    let tokens = query_tokens(query)
+        .into_iter()
+        .map(|token| format!("\"{token}\""))
         .collect::<Vec<_>>();
     if tokens.is_empty() {
         None
     } else {
         Some(tokens.join(" AND "))
     }
+}
+
+fn find_first_token_match(text: &str, tokens: &[String]) -> Option<(usize, usize)> {
+    let mut word_start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_alphanumeric() {
+            if word_start.is_none() {
+                word_start = Some(idx);
+            }
+        } else if let Some(start) = word_start.take() {
+            let word = text[start..idx].to_lowercase();
+            if tokens.iter().any(|token| token == &word) {
+                return Some((start, idx));
+            }
+        }
+    }
+    if let Some(start) = word_start {
+        let word = text[start..].to_lowercase();
+        if tokens.iter().any(|token| token == &word) {
+            return Some((start, text.len()));
+        }
+    }
+    None
+}
+
+fn build_search_snippet(text: &str, fallback_preview: &str, query: &str) -> String {
+    const BEFORE_CHARS: usize = 50;
+    const AFTER_CHARS: usize = 110;
+
+    let tokens = query_tokens(query);
+    let Some((match_start, _match_end)) = find_first_token_match(text, &tokens) else {
+        return fallback_preview.to_string();
+    };
+
+    let mut start_byte = 0;
+    let mut prefix_clipped = false;
+    for (count, (idx, _)) in text[..match_start].char_indices().rev().enumerate() {
+        if count >= BEFORE_CHARS {
+            start_byte = idx;
+            prefix_clipped = true;
+            break;
+        }
+        start_byte = idx;
+    }
+    if prefix_clipped {
+        if let Some(ws_rel) = text[start_byte..match_start].find(char::is_whitespace) {
+            let after_ws = start_byte + ws_rel;
+            let trimmed_rel = text[after_ws..match_start]
+                .find(|ch: char| !ch.is_whitespace())
+                .unwrap_or(0);
+            start_byte = after_ws + trimmed_rel;
+        }
+    } else {
+        start_byte = 0;
+    }
+
+    let mut end_byte = text.len();
+    let mut suffix_clipped = false;
+    for (count, (rel_idx, _)) in text[match_start..].char_indices().enumerate() {
+        if count >= AFTER_CHARS {
+            end_byte = match_start + rel_idx;
+            suffix_clipped = true;
+            break;
+        }
+    }
+    if suffix_clipped
+        && let Some(ws_rel) = text[match_start..end_byte].rfind(char::is_whitespace)
+        && ws_rel > 0
+    {
+        end_byte = match_start + ws_rel;
+    }
+
+    let normalized = text[start_byte..end_byte]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.is_empty() {
+        return fallback_preview.to_string();
+    }
+
+    let mut out = String::new();
+    if prefix_clipped && start_byte > 0 {
+        out.push('…');
+    }
+    out.push_str(&normalized);
+    if suffix_clipped && end_byte < text.len() {
+        out.push('…');
+    }
+    out
 }
 
 fn map_thread_rows<P>(stmt: &mut rusqlite::Statement<'_>, params: P) -> Result<Vec<ThreadSummary>>
@@ -733,7 +873,10 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
     })
 }
 
-fn map_search_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSearchHit> {
+fn map_search_hit(row: &rusqlite::Row<'_>, query: &str) -> rusqlite::Result<MessageSearchHit> {
+    let text: String = row.get(5)?;
+    let preview: String = row.get(6)?;
+    let snippet = build_search_snippet(&text, &preview, query);
     Ok(MessageSearchHit {
         message: NormalizedMessage {
             message_id: row.get(0)?,
@@ -741,11 +884,12 @@ fn map_search_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSearchHit>
             ordinal: row.get::<_, i64>(2)? as usize,
             role: row.get(3)?,
             timestamp: row.get(4)?,
-            text: row.get(5)?,
-            preview: row.get(6)?,
+            text,
+            preview,
         },
         thread_title: row.get(7)?,
         thread_updated_at: row.get(8)?,
+        snippet,
     })
 }
 
@@ -776,7 +920,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{ThreadIndex, build_match_query};
+    use super::{ThreadIndex, build_match_query, build_search_snippet, escape_like_pattern};
     use crate::model::{NormalizedMessage, ParsedThread};
 
     #[test]
@@ -785,6 +929,30 @@ mod tests {
             build_match_query("build a CLI"),
             Some("\"build\" AND \"a\" AND \"cli\"".to_string())
         );
+        assert_eq!(build_match_query("   ---  "), None);
+    }
+
+    #[test]
+    fn escapes_sql_like_wildcards() {
+        assert_eq!(escape_like_pattern(r"100%_a\b"), r"100\%\_a\\b");
+    }
+
+    #[test]
+    fn search_snippet_centers_around_match_in_huge_message() {
+        let prefix = "alpha ".repeat(500);
+        let suffix = "omega ".repeat(500);
+        let huge = format!("{prefix}homebrew cask publish target {suffix}");
+        let snippet = build_search_snippet(&huge, "alpha alpha...", "homebrew");
+        assert!(snippet.contains("homebrew cask"), "snippet was: {snippet}");
+        assert!(snippet.starts_with('…'), "snippet was: {snippet}");
+        assert!(snippet.ends_with('…'), "snippet was: {snippet}");
+        assert!(snippet.chars().count() < 200, "snippet too long: {snippet}");
+    }
+
+    #[test]
+    fn search_snippet_falls_back_when_match_is_only_in_title() {
+        let snippet = build_search_snippet("unrelated body text", "unrelated body text", "title");
+        assert_eq!(snippet, "unrelated body text");
     }
 
     #[test]

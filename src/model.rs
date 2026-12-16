@@ -93,6 +93,7 @@ pub struct MessageSearchHit {
     pub message: NormalizedMessage,
     pub thread_title: String,
     pub thread_updated_at: Option<String>,
+    pub snippet: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
