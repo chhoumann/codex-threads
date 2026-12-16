@@ -435,3 +435,92 @@ fn sync_follows_symlinks_and_avoids_symlink_cycles() {
     assert_eq!(hits(home.path(), "emerald"), 1);
     assert_eq!(hits(home.path(), "sapphire"), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn raw_lookup_and_sync_skip_unresolvable_symlink_cycles() {
+    use std::os::unix::fs::symlink;
+
+    for links in [vec![("loop", "loop")], vec![("a", "b"), ("b", "a")]] {
+        let home = tempdir().unwrap();
+        let root = home.path().join(".codex/sessions");
+        fs::create_dir_all(root.join("month")).unwrap();
+        let target = root.join("month/demo.jsonl");
+        fs::write(
+            &target,
+            r#"{"type":"session_meta","payload":{"id":"demo"}}"#,
+        )
+        .unwrap();
+        for (name, dest) in links {
+            symlink(dest, root.join(name)).unwrap();
+        }
+        let raw = cli(home.path(), &["raw", "session", "demo"], 0);
+        assert_eq!(raw["path"], target.to_str().unwrap());
+        assert_eq!(cli(home.path(), &["sync"], 0)["scanned_files"], 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_counts_a_symlinked_archive_once() {
+    let home = tempdir().unwrap();
+    let target = home.path().join(CLAUDE);
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(
+        &target,
+        r#"{"type":"user","message":{"role":"user","content":"indigo"}}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&target, target.with_file_name("alias.jsonl")).unwrap();
+    let report = cli(home.path(), &["sync"], 0);
+    assert_eq!(report["scanned_files"], 1, "alias scanned twice");
+    assert_eq!(report["indexed_threads"], 1);
+    assert_eq!(report["indexed_messages"], 1);
+    let search = cli(home.path(), &["messages", "search", "indigo"], 0);
+    assert_eq!(search["count"], 1);
+    assert_eq!(search["hits"][0]["message"]["thread_id"], "claude:example");
+}
+
+fn check_search_snippet(query: &str, expected: &str) {
+    let home = tempdir().unwrap();
+    let path = home.path().join(CLAUDE);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let padding = "filler ".repeat(100);
+    let text = format!("common opening {padding}common\n\tnarwhal {padding}résumé {padding}end");
+    let line = serde_json::json!({"type":"user","message":{"role":"user","content":text}});
+    fs::write(path, line.to_string()).unwrap();
+    cli(home.path(), &["sync"], 0);
+    let report = cli(home.path(), &["messages", "search", query], 0);
+    assert_eq!(report["count"], 1);
+    let hit = &report["hits"][0];
+    assert_eq!(hit["message"]["text"], text);
+    let snippet = hit["snippet"].as_str().unwrap();
+    assert!(
+        snippet.contains(expected),
+        "missing {expected} in snippet: {snippet}"
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_codex-threads"))
+        .env("HOME", home.path())
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_HOME")
+        .args(["--source", "claude", "messages", "search", query])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .ends_with(snippet)
+    );
+}
+
+#[test]
+fn search_shows_distinctive_terms_in_json_and_text() {
+    check_search_snippet("common narwhal", "common narwhal");
+}
+
+#[test]
+fn search_shows_diacritic_matches_in_json_and_text() {
+    check_search_snippet("resume", "résumé");
+}
