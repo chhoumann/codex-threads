@@ -441,7 +441,7 @@ impl ThreadIndex {
         };
 
         if matches.is_empty() {
-            let query_expr = build_match_query(trimmed);
+            let query_expr = build_match_query(&query_terms(trimmed));
             if let Some(query_expr) = query_expr {
                 matches = if let Some(provider) = provider_filter {
                     let mut stmt = self.conn.prepare(
@@ -566,7 +566,8 @@ impl ThreadIndex {
         query: &str,
         limit: usize,
     ) -> Result<MessageSearchReport> {
-        let Some(query_expr) = build_match_query(query) else {
+        let terms = query_terms(query);
+        let Some(query_expr) = build_match_query(&terms) else {
             return Ok(MessageSearchReport {
                 query: query.to_string(),
                 count: 0,
@@ -575,11 +576,18 @@ impl ThreadIndex {
         };
 
         let limit_i64 = clamp_limit(limit);
+        // Only highlight the returned rows. Each term gets its own FTS offsets so
+        // different spellings of a folded word count as the same term.
+        let mut highlight = self.conn.prepare(
+            "SELECT highlight(messages_fts, 1, ?1, ?1)
+             FROM messages_fts WHERE rowid = ?2 AND messages_fts MATCH ?3",
+        )?;
+        let map_hit = |row: &rusqlite::Row<'_>| map_search_hit(row, &mut highlight, &terms);
         let hits = if let Some(provider) = provider_filter {
             let mut stmt = self.conn.prepare(
                 r#"
                 SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
-                       t.title, t.updated_at
+                       t.title, t.updated_at, m.id
                 FROM messages_fts f
                 JOIN messages m ON m.id = f.rowid
                 JOIN threads t ON t.thread_id = m.thread_id
@@ -588,15 +596,13 @@ impl ThreadIndex {
                 LIMIT ?3
                 "#,
             )?;
-            let rows = stmt.query_map(params![provider, query_expr, limit_i64], |row| {
-                map_search_hit(row, query)
-            })?;
+            let rows = stmt.query_map(params![provider, query_expr, limit_i64], map_hit)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             let mut stmt = self.conn.prepare(
                 r#"
                 SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
-                       t.title, t.updated_at
+                       t.title, t.updated_at, m.id
                 FROM messages_fts f
                 JOIN messages m ON m.id = f.rowid
                 JOIN threads t ON t.thread_id = m.thread_id
@@ -605,9 +611,7 @@ impl ThreadIndex {
                 LIMIT ?2
                 "#,
             )?;
-            let rows = stmt.query_map(params![query_expr, limit_i64], |row| {
-                map_search_hit(row, query)
-            })?;
+            let rows = stmt.query_map(params![query_expr, limit_i64], map_hit)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
@@ -740,113 +744,97 @@ fn escape_like_pattern(input: &str) -> String {
     escaped
 }
 
-fn query_tokens(query: &str) -> Vec<String> {
+fn query_terms(query: &str) -> Vec<String> {
     query
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|token| !token.is_empty())
-        .map(str::to_lowercase)
+        .map(|token| format!("\"{}\"", token.to_lowercase()))
         .collect()
 }
 
-fn build_match_query(query: &str) -> Option<String> {
-    let tokens = query_tokens(query)
-        .into_iter()
-        .map(|token| format!("\"{token}\""))
-        .collect::<Vec<_>>();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" AND "))
-    }
+fn build_match_query(terms: &[String]) -> Option<String> {
+    (!terms.is_empty()).then(|| terms.join(" AND "))
 }
 
-fn find_first_token_match(text: &str, tokens: &[String]) -> Option<(usize, usize)> {
-    let mut word_start: Option<usize> = None;
-    for (idx, ch) in text.char_indices() {
-        if ch.is_alphanumeric() {
-            if word_start.is_none() {
-                word_start = Some(idx);
+fn build_search_snippet(
+    highlight: &mut rusqlite::Statement<'_>,
+    rowid: i64,
+    terms: &[String],
+    text: &str,
+    preview: &str,
+) -> rusqlite::Result<String> {
+    use std::cmp::Reverse;
+
+    // Keep the existing 160-character display budget, including for very long tokens.
+    const WIDTH: usize = 160;
+    let mut marker = "<hit>".to_string();
+    while text.contains(&marker) {
+        marker.push('>');
+    }
+    let mut matches = Vec::new();
+    let mut frequency = vec![0usize; terms.len()];
+    for (term, expression) in terms.iter().enumerate() {
+        let marked: String =
+            highlight.query_row(params![marker, rowid, expression], |row| row.get(0))?;
+        let mut offset = 0;
+        for (i, part) in marked.split(&marker).enumerate() {
+            let end = offset + part.chars().count();
+            if i % 2 == 1 {
+                matches.push((offset, end, term));
+                frequency[term] += 1;
             }
-        } else if let Some(start) = word_start.take() {
-            let word = text[start..idx].to_lowercase();
-            if tokens.iter().any(|token| token == &word) {
-                return Some((start, idx));
-            }
+            offset = end;
         }
     }
-    if let Some(start) = word_start {
-        let word = text[start..].to_lowercase();
-        if tokens.iter().any(|token| token == &word) {
-            return Some((start, text.len()));
+
+    // For each right edge, the latest occurrence of each term gives the
+    // tightest window covering those terms. Prefer rarer hits when isolated.
+    matches.sort_unstable();
+    matches.dedup_by_key(|m| m.0);
+    let mut latest = HashMap::new();
+    let mut best = None;
+    for (start, end, term) in matches {
+        latest.retain(|_, pos| end - *pos <= WIDTH);
+        latest.insert(term, start);
+        let left = *latest.values().min().unwrap();
+        let score = if latest.len() == 1 {
+            (1, Reverse(frequency[term]), end - start)
+        } else {
+            (latest.len(), Reverse(end - left), 0)
+        };
+        if best.is_none_or(|(prev, _, _)| score > prev) {
+            best = Some((score, left, end));
         }
     }
-    None
-}
-
-fn build_search_snippet(text: &str, fallback_preview: &str, query: &str) -> String {
-    const BEFORE_CHARS: usize = 50;
-    const AFTER_CHARS: usize = 110;
-
-    let tokens = query_tokens(query);
-    let Some((match_start, _match_end)) = find_first_token_match(text, &tokens) else {
-        return fallback_preview.to_string();
+    let Some((_, left, right)) = best else {
+        return Ok(preview.to_owned());
     };
 
-    let mut start_byte = 0;
-    let mut prefix_clipped = false;
-    for (count, (idx, _)) in text[..match_start].char_indices().rev().enumerate() {
-        if count >= BEFORE_CHARS {
-            start_byte = idx;
-            prefix_clipped = true;
-            break;
-        }
-        start_byte = idx;
-    }
-    if prefix_clipped {
-        if let Some(ws_rel) = text[start_byte..match_start].find(char::is_whitespace) {
-            let after_ws = start_byte + ws_rel;
-            let trimmed_rel = text[after_ws..match_start]
-                .find(|ch: char| !ch.is_whitespace())
-                .unwrap_or(0);
-            start_byte = after_ws + trimmed_rel;
-        }
-    } else {
-        start_byte = 0;
-    }
-
-    let mut end_byte = text.len();
-    let mut suffix_clipped = false;
-    for (count, (rel_idx, _)) in text[match_start..].char_indices().enumerate() {
-        if count >= AFTER_CHARS {
-            end_byte = match_start + rel_idx;
-            suffix_clipped = true;
-            break;
-        }
-    }
-    if suffix_clipped
-        && let Some(ws_rel) = text[match_start..end_byte].rfind(char::is_whitespace)
-        && ws_rel > 0
+    let start = left.saturating_sub(WIDTH.saturating_sub(right - left) / 2);
+    let mut chars = text.chars().skip(start);
+    let window: String = chars.by_ref().take(WIDTH).collect();
+    let clipped_end = chars.next().is_some();
+    let mut visible = window.as_str();
+    if clipped_end
+        && let Some((head, _)) = visible.rsplit_once(char::is_whitespace)
+        && head.chars().count() >= right - start
     {
-        end_byte = match_start + ws_rel;
+        visible = head;
     }
-
-    let normalized = text[start_byte..end_byte]
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if normalized.is_empty() {
-        return fallback_preview.to_string();
+    if start > 0
+        && let Some((head, tail)) = visible.split_once(char::is_whitespace)
+        && head.chars().count() < left - start
+    {
+        visible = tail;
     }
-
-    let mut out = String::new();
-    if prefix_clipped && start_byte > 0 {
-        out.push('…');
+    let mut snippet = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    if start > 0 {
+        snippet.insert(0, '…');
     }
-    out.push_str(&normalized);
-    if suffix_clipped && end_byte < text.len() {
-        out.push('…');
+    if clipped_end {
+        snippet.push('…');
     }
-    out
+    Ok(snippet)
 }
 
 fn map_thread_rows<P>(stmt: &mut rusqlite::Statement<'_>, params: P) -> Result<Vec<ThreadSummary>>
@@ -873,10 +861,14 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
     })
 }
 
-fn map_search_hit(row: &rusqlite::Row<'_>, query: &str) -> rusqlite::Result<MessageSearchHit> {
+fn map_search_hit(
+    row: &rusqlite::Row<'_>,
+    highlight: &mut rusqlite::Statement<'_>,
+    terms: &[String],
+) -> rusqlite::Result<MessageSearchHit> {
     let text: String = row.get(5)?;
     let preview: String = row.get(6)?;
-    let snippet = build_search_snippet(&text, &preview, query);
+    let snippet = build_search_snippet(highlight, row.get(9)?, terms, &text, &preview)?;
     Ok(MessageSearchHit {
         message: NormalizedMessage {
             message_id: row.get(0)?,
@@ -917,19 +909,20 @@ fn map_indexed_file_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedFi
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::path::Path;
 
     use tempfile::tempdir;
 
-    use super::{ThreadIndex, build_match_query, build_search_snippet, escape_like_pattern};
+    use super::{ThreadIndex, build_match_query, escape_like_pattern, query_terms};
     use crate::model::{NormalizedMessage, ParsedThread};
 
     #[test]
     fn builds_match_query_from_words() {
         assert_eq!(
-            build_match_query("build a CLI"),
+            build_match_query(&query_terms("build a CLI")),
             Some("\"build\" AND \"a\" AND \"cli\"".to_string())
         );
-        assert_eq!(build_match_query("   ---  "), None);
+        assert_eq!(build_match_query(&query_terms("   ---  ")), None);
     }
 
     #[test]
@@ -937,12 +930,53 @@ mod tests {
         assert_eq!(escape_like_pattern(r"100%_a\b"), r"100\%\_a\\b");
     }
 
+    fn search_snippet(text: &str, query: &str) -> String {
+        let index = ThreadIndex::open(Path::new(":memory:")).unwrap();
+        let mut thread = parsed_thread("codex", "demo", "demo.jsonl");
+        thread.messages[0].text = text.to_string();
+        thread.messages[0].preview = crate::session::preview_text(text);
+        index.upsert_thread(&thread, 10, 1).unwrap();
+        let mut report = index.search_messages(None, query, 1).unwrap();
+        report.hits.pop().unwrap().snippet
+    }
+
+    #[test]
+    fn search_snippet_prefers_the_tightest_group_of_distinct_terms() {
+        let padding = "filler ".repeat(100);
+        let text = format!(
+            "common common {padding}common separate words narwhal {padding}common\n\tnarwhal {padding}"
+        );
+        let snippet = search_snippet(&text, "common narwhal");
+        assert!(
+            snippet.contains("common narwhal"),
+            "missed tightest match: {snippet}"
+        );
+    }
+
+    #[test]
+    fn search_snippet_prefers_a_rare_term_when_matches_are_far_apart() {
+        let text = format!("the the the {}narwhal", "filler ".repeat(100));
+        let snippet = search_snippet(&text, "the narwhal");
+        assert!(
+            snippet.contains("narwhal"),
+            "missed isolated term: {snippet}"
+        );
+    }
+
+    #[test]
+    fn search_snippet_uses_fts_diacritic_folding() {
+        let padding = "界".repeat(300);
+        let snippet = search_snippet(&format!("{padding} résumé {padding}"), "resume");
+        assert!(snippet.contains("résumé"), "missed folded match: {snippet}");
+        assert!(snippet.chars().count() < 200, "snippet too long: {snippet}");
+    }
+
     #[test]
     fn search_snippet_centers_around_match_in_huge_message() {
         let prefix = "alpha ".repeat(500);
         let suffix = "omega ".repeat(500);
         let huge = format!("{prefix}homebrew cask publish target {suffix}");
-        let snippet = build_search_snippet(&huge, "alpha alpha...", "homebrew");
+        let snippet = search_snippet(&huge, "homebrew");
         assert!(snippet.contains("homebrew cask"), "snippet was: {snippet}");
         assert!(snippet.starts_with('…'), "snippet was: {snippet}");
         assert!(snippet.ends_with('…'), "snippet was: {snippet}");
@@ -951,7 +985,7 @@ mod tests {
 
     #[test]
     fn search_snippet_falls_back_when_match_is_only_in_title() {
-        let snippet = build_search_snippet("unrelated body text", "unrelated body text", "title");
+        let snippet = search_snippet("unrelated body text", "title");
         assert_eq!(snippet, "unrelated body text");
     }
 

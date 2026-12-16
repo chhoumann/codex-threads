@@ -72,57 +72,71 @@ pub fn scan_source_files(codex_home: &Path) -> Result<Vec<SourceFile>> {
     Ok(files)
 }
 
-/// Visit regular files (following symlinks with cycle detection) until the
-/// callback returns true, then return that path. Only the root is optional.
-/// A failed descent must abort pruning.
+fn unresolved_link(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    err.kind() == std::io::ErrorKind::NotFound
+}
+
+/// Visit each matching regular file once, stopping when the callback returns true.
+/// Only the root is optional. A failed descent must abort pruning.
 pub fn walk_files(
     root: &Path,
     max_depth: Option<usize>,
-    mut visit: impl FnMut(&Path, usize) -> Result<bool>,
+    matches: impl Fn(&Path, usize) -> bool,
+    mut visit: impl FnMut(&Path) -> Result<bool>,
 ) -> Result<Option<PathBuf>> {
     match root.symlink_metadata() {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         result => result.with_context(|| format!("failed to inspect {}", root.display()))?,
     };
-    let mut visited_dirs = HashSet::new();
-    if let Ok(canonical_root) = std::fs::canonicalize(root) {
-        visited_dirs.insert(canonical_root);
-    }
-    let mut pending = vec![(root.to_path_buf(), 1)];
-    while let Some((dir, depth)) = pending.pop() {
+    let canonical_root = root
+        .canonicalize()
+        .with_context(|| format!("failed to resolve {}", root.display()))?;
+    let mut visited_dirs = HashSet::from([canonical_root.clone()]);
+    let mut visited_files = HashSet::new();
+    let mut aliases = Vec::new();
+    let mut pending = vec![(root.to_path_buf(), canonical_root, 1)];
+    while let Some((dir, canonical_dir, depth)) = pending.pop() {
         let context = || format!("failed to read {}", dir.display());
         for entry in std::fs::read_dir(&dir).with_context(context)? {
             let entry = entry.with_context(context)?;
             let path = entry.path();
             let kind = entry.file_type().with_context(context)?;
-            let (is_dir, is_file) = if kind.is_symlink() {
-                match std::fs::metadata(&path) {
-                    Ok(meta) => (meta.is_dir(), meta.is_file()),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(err) => {
-                        return Err(err)
-                            .with_context(|| format!("failed to inspect {}", path.display()));
-                    }
-                }
+            let (target, canonical) = if kind.is_symlink() {
+                let inspect = || format!("failed to inspect {}", path.display());
+                let canonical = match path.canonicalize() {
+                    Err(err) if unresolved_link(&err) => continue,
+                    result => result.with_context(inspect)?,
+                };
+                (
+                    canonical.metadata().with_context(inspect)?.file_type(),
+                    canonical,
+                )
             } else {
-                (kind.is_dir(), kind.is_file())
+                (kind, canonical_dir.join(entry.file_name()))
             };
-            if is_dir && max_depth.is_none_or(|max| depth < max) {
-                match std::fs::canonicalize(&path) {
-                    Ok(canonical) => {
-                        if !visited_dirs.insert(canonical) {
-                            continue;
-                        }
-                    }
-                    Err(err) if kind.is_symlink() && err.kind() == std::io::ErrorKind::NotFound => {
-                        continue;
-                    }
-                    Err(_) => {}
+            if target.is_dir() && max_depth.is_none_or(|max| depth < max) {
+                if visited_dirs.insert(canonical.clone()) {
+                    pending.push((path, canonical, depth + 1));
                 }
-                pending.push((path, depth + 1));
-            } else if is_file && visit(&path, depth)? {
-                return Ok(Some(path));
+            } else if target.is_file() && matches(&path, depth) {
+                if kind.is_symlink() {
+                    aliases.push((path, canonical));
+                } else if visited_files.insert(canonical) && visit(&path)? {
+                    return Ok(Some(path));
+                }
             }
+        }
+    }
+
+    // Filenames can determine thread IDs. Prefer the original, then a stable alias.
+    aliases.sort_unstable();
+    for (path, canonical) in aliases {
+        if visited_files.insert(canonical) && visit(&path)? {
+            return Ok(Some(path));
         }
     }
     Ok(None)
@@ -135,12 +149,11 @@ pub fn scan_root(
     exact_depth: Option<usize>,
     files: &mut Vec<SourceFile>,
 ) -> Result<()> {
-    walk_files(root, exact_depth, |path, depth| {
-        if exact_depth.is_some_and(|expected| depth != expected)
-            || path.extension().is_none_or(|ext| ext != "jsonl")
-        {
-            return Ok(false);
-        }
+    let is_archive = |path: &Path, depth| {
+        exact_depth.is_none_or(|expected| depth == expected)
+            && path.extension().is_some_and(|ext| ext == "jsonl")
+    };
+    walk_files(root, exact_depth, is_archive, |path| {
         let metadata = path
             .metadata()
             .with_context(|| format!("failed to inspect {}", path.display()))?;
@@ -520,13 +533,14 @@ pub fn locate_thread_file(
         (codex_home.join("sessions"), "live"),
         (codex_home.join("archived_sessions"), "archived"),
     ] {
-        let found = walk_files(&root, None, |path, _| {
-            Ok(path.extension().is_some_and(|ext| ext == "jsonl")
+        let matches = |path: &Path, _| {
+            path.extension().is_some_and(|ext| ext == "jsonl")
                 && path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.contains(thread_id)))
-        })?;
+                    .is_some_and(|name| name.contains(thread_id))
+        };
+        let found = walk_files(&root, None, matches, |_| Ok(true))?;
         if let Some(path) = found {
             return Ok(Some((path, source_kind)));
         }
@@ -542,6 +556,40 @@ mod tests {
         clean_message_text, infer_title, load_raw_records, parse_thread_file, preview_text,
         truncate,
     };
+
+    #[cfg(unix)]
+    #[test]
+    fn lookup_skips_self_and_mutual_symlink_loops() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempdir().unwrap();
+        let root = home.path().join("sessions");
+        std::fs::create_dir_all(root.join("month")).unwrap();
+        let target = root.join("month/demo.jsonl");
+        std::fs::write(&target, "").unwrap();
+        symlink("loop", root.join("loop")).unwrap();
+        symlink("b", root.join("a")).unwrap();
+        symlink("a", root.join("b")).unwrap();
+        let found = super::locate_thread_file(home.path(), "demo")
+            .expect("symlink loops must not abort lookup");
+        assert_eq!(found, Some((target, "live")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_prefers_original_filename_over_file_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempdir().unwrap();
+        let root = home.path().join("sessions");
+        std::fs::create_dir_all(root.join("month")).unwrap();
+        let target = root.join("month/demo.jsonl");
+        std::fs::write(&target, "").unwrap();
+        symlink("month/demo.jsonl", root.join("alias.jsonl")).unwrap();
+        let files = super::scan_source_files(home.path()).unwrap();
+        assert_eq!(files.len(), 1, "symlink alias duplicated a source file");
+        assert_eq!(files[0].path, target);
+    }
 
     #[test]
     fn preview_uses_first_non_empty_line() {

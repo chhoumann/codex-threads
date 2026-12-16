@@ -23,13 +23,11 @@ pub fn read_claude_session_index(
 ) -> Result<HashMap<String, ClaudeSessionIndexEntry>> {
     let mut entries = HashMap::new();
     let projects = claude_home.join("projects");
-    walk_files(&projects, Some(2), |path, _| {
-        if path
-            .file_name()
-            .is_none_or(|name| name != "sessions-index.json")
-        {
-            return Ok(false);
-        }
+    let is_index = |path: &Path, _| {
+        path.file_name()
+            .is_some_and(|name| name == "sessions-index.json")
+    };
+    walk_files(&projects, Some(2), is_index, |path| {
         let value: Value = serde_json::from_reader(
             File::open(path).with_context(|| format!("failed to open {}", path.display()))?,
         )
@@ -239,11 +237,12 @@ pub fn locate_claude_thread_file(claude_home: &Path, thread_id: &str) -> Result<
         return Ok(None);
     }
     let projects = claude_home.join("projects");
-    walk_files(&projects, Some(2), |path, depth| {
-        Ok(depth == 2
+    let matches = |path: &Path, depth| {
+        depth == 2
             && path.extension().is_some_and(|ext| ext == "jsonl")
-            && path.file_stem().is_some_and(|stem| stem == needle))
-    })
+            && path.file_stem().is_some_and(|stem| stem == needle)
+    };
+    walk_files(&projects, Some(2), matches, |_| Ok(true))
 }
 
 fn parse_claude_message_record(value: &Value) -> Option<(&str, String)> {
