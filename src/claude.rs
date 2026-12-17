@@ -1,14 +1,17 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
+use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
+use crate::jsonl::{Text, archive_stem, read_lines};
 use crate::model::{NormalizedMessage, ParsedThread};
 use crate::session::{
-    SourceFile, collapse_blank_lines, preview_text, scan_root, truncate, walk_files,
+    ContentItem, SourceFile, collapse_blank_lines, one_file_per_thread, preview_text, scan_root,
+    truncate, walk_files,
 };
 
 #[derive(Debug, Clone)]
@@ -22,7 +25,7 @@ pub fn read_claude_session_index(
     claude_home: &Path,
 ) -> Result<HashMap<String, ClaudeSessionIndexEntry>> {
     let mut entries = HashMap::new();
-    let projects = claude_home.join("projects");
+    let projects = claude_root(claude_home);
     let is_index = |path: &Path, _| {
         path.file_name()
             .is_some_and(|name| name == "sessions-index.json")
@@ -33,7 +36,7 @@ pub fn read_claude_session_index(
         )
         .with_context(|| format!("failed to parse {}", path.display()))?;
         let Some(index_entries) = value.get("entries").and_then(Value::as_array) else {
-            return Ok(false);
+            return Ok(());
         };
         for item in index_entries {
             let Some(session_id) = item.get("sessionId").and_then(Value::as_str) else {
@@ -60,32 +63,67 @@ pub fn read_claude_session_index(
                 },
             );
         }
-        Ok(false)
+        Ok(())
     })?;
     Ok(entries)
+}
+
+pub fn claude_root(claude_home: &Path) -> PathBuf {
+    claude_home.join("projects")
 }
 
 pub fn scan_claude_source_files(claude_home: &Path) -> Result<Vec<SourceFile>> {
     let mut files = Vec::new();
     scan_root(
-        &claude_home.join("projects"),
+        &claude_root(claude_home),
         "claude",
         "project",
         Some(2),
         &mut files,
     )?;
-    Ok(files)
+    Ok(one_file_per_thread(files))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeRecord<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Text<'a>,
+    #[serde(default, borrow)]
+    timestamp: Text<'a>,
+    #[serde(default, borrow)]
+    cwd: Text<'a>,
+    #[serde(default, borrow)]
+    user_type: Text<'a>,
+    #[serde(default, borrow)]
+    entrypoint: Text<'a>,
+    #[serde(default, borrow)]
+    version: Text<'a>,
+    #[serde(default, borrow)]
+    custom_title: Text<'a>,
+    #[serde(default, borrow)]
+    ai_title: Text<'a>,
+    #[serde(default)]
+    is_meta: Option<bool>,
+    #[serde(default, borrow)]
+    message: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeMessage<'a> {
+    #[serde(default, borrow)]
+    id: Text<'a>,
+    #[serde(default, borrow)]
+    role: Text<'a>,
+    #[serde(default, borrow)]
+    content: Option<&'a RawValue>,
 }
 
 pub fn parse_claude_thread_file(
     path: &Path,
     title_override: Option<&ClaudeSessionIndexEntry>,
 ) -> Result<ParsedThread> {
-    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let reader = BufReader::new(file);
-    let raw_session_id = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
+    let raw_session_id = archive_stem(path)
         .map(ToOwned::to_owned)
         .ok_or_else(|| anyhow!("failed to infer Claude session id from {}", path.display()))?;
     let thread_id = format!("claude:{raw_session_id}");
@@ -101,79 +139,56 @@ pub fn parse_claude_thread_file(
     let mut messages: Vec<NormalizedMessage> = Vec::new();
     let mut last_assistant_record_id: Option<String> = None;
 
-    for (idx, line) in reader.lines().enumerate() {
-        let line_number = idx + 1;
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
+    let skipped = read_lines(path, |line| {
+        let record: ClaudeRecord = serde_json::from_slice(line)?;
+        let timestamp = record.timestamp.get();
+        if let Some(timestamp) = timestamp {
+            timestamp.clone_into(last_timestamp.get_or_insert_default());
         }
-        let value: Value = serde_json::from_str(&line)
-            .with_context(|| format!("failed to parse {}:{}", path.display(), line_number))?;
-        let record_type = value
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let timestamp = value
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        if let Some(ts) = &timestamp {
-            last_timestamp = Some(ts.clone());
-        }
+        record.cwd.fill(&mut cwd);
+        record.user_type.fill(&mut originator);
+        record.entrypoint.fill(&mut source);
+        record.version.fill(&mut cli_version);
 
-        if cwd.is_none() {
-            cwd = value
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-        }
-        if originator.is_none() {
-            originator = value
-                .get("userType")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-        }
-        if source.is_none() {
-            source = value
-                .get("entrypoint")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-        }
-        if cli_version.is_none() {
-            cli_version = value
-                .get("version")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-        }
-
-        match record_type {
-            "custom-title" => {
-                if let Some(title) =
-                    first_non_empty([value.get("customTitle").and_then(Value::as_str)])
-                {
+        match record.kind.get() {
+            Some("custom-title") => {
+                if let Some(title) = first_non_empty([record.custom_title.get()]) {
                     custom_title = Some(title.to_string());
                 }
             }
-            "ai-title" => {
-                if let Some(title) = first_non_empty([value.get("aiTitle").and_then(Value::as_str)])
-                {
+            Some("ai-title") => {
+                if let Some(title) = first_non_empty([record.ai_title.get()]) {
                     ai_title = Some(title.to_string());
                 }
             }
-            "user" | "assistant" => {
-                let Some((role, text)) = parse_claude_message_record(&value) else {
-                    continue;
+            Some("user" | "assistant") => {
+                if record.is_meta == Some(true) {
+                    return Ok(());
+                }
+                let Some(message) = record.message else {
+                    return Ok(());
                 };
+                let message: ClaudeMessage = serde_json::from_str(message.get())?;
+                let role = match message.role.get() {
+                    Some(role @ ("user" | "assistant")) => role,
+                    _ => return Ok(()),
+                };
+                let Some(content) = message.content else {
+                    return Ok(());
+                };
+                let Some(text) = extract_content_text(content, role)? else {
+                    return Ok(());
+                };
+                let text = clean_claude_message_text(&text);
+                if text.is_empty() {
+                    return Ok(());
+                }
                 if role == "user" && first_user_text.is_none() {
                     first_user_text = Some(text.clone());
                 }
 
                 if role == "assistant" {
-                    let current_record_id = value
-                        .get("message")
-                        .and_then(|message| message.get("id"))
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
+                    let current_record_id = message.id.into_owned();
                     if current_record_id.is_some()
                         && current_record_id == last_assistant_record_id
                         && let Some(last) = messages.last_mut()
@@ -182,7 +197,7 @@ pub fn parse_claude_thread_file(
                         last.text.push_str("\n\n");
                         last.text.push_str(&text);
                         last.preview = preview_text(&last.text);
-                        continue;
+                        return Ok(());
                     }
                     last_assistant_record_id = current_record_id;
                 } else {
@@ -195,7 +210,7 @@ pub fn parse_claude_thread_file(
                     thread_id: thread_id.clone(),
                     ordinal,
                     role: role.to_string(),
-                    timestamp: timestamp.clone(),
+                    timestamp: timestamp.map(ToOwned::to_owned),
                     preview: preview_text(&text),
                     text,
                 });
@@ -204,7 +219,8 @@ pub fn parse_claude_thread_file(
                 last_assistant_record_id = None;
             }
         }
-    }
+        Ok(())
+    })?;
 
     let title = custom_title
         .or(ai_title)
@@ -228,79 +244,35 @@ pub fn parse_claude_thread_file(
         originator,
         source,
         cli_version,
+        skipped,
     })
 }
 
-pub fn locate_claude_thread_file(claude_home: &Path, thread_id: &str) -> Result<Option<PathBuf>> {
-    let needle = thread_id.strip_prefix("claude:").unwrap_or(thread_id);
-    if needle.trim().is_empty() {
-        return Ok(None);
+/// Message content is either a plain string or a list of typed blocks.
+fn extract_content_text(content: &RawValue, role: &str) -> serde_json::Result<Option<String>> {
+    match content.get().as_bytes().first() {
+        Some(b'"') => return serde_json::from_str(content.get()),
+        Some(b'[') => {}
+        _ => return Ok(None),
     }
-    let projects = claude_home.join("projects");
-    let matches = |path: &Path, depth| {
-        depth == 2
-            && path.extension().is_some_and(|ext| ext == "jsonl")
-            && path.file_stem().is_some_and(|stem| stem == needle)
-    };
-    walk_files(&projects, Some(2), matches, |_| Ok(true))
-}
-
-fn parse_claude_message_record(value: &Value) -> Option<(&str, String)> {
-    if value
-        .get("isMeta")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    let message = value.get("message")?.as_object()?;
-    let role = message.get("role")?.as_str()?;
-    if role != "user" && role != "assistant" {
-        return None;
-    }
-
-    let text = extract_content_text(message.get("content")?, role)?;
-    let cleaned = clean_claude_message_text(&text);
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some((role, cleaned))
-    }
-}
-
-fn extract_content_text(content: &Value, role: &str) -> Option<String> {
-    if let Some(text) = content.as_str() {
-        return Some(text.to_string());
-    }
-    let items = content.as_array()?;
+    let items: Vec<ContentItem> = serde_json::from_str(content.get())?;
     if role == "user"
         && items
             .iter()
-            .any(|item| item.get("type").and_then(Value::as_str) == Some("tool_result"))
+            .any(|item| item.kind.get() == Some("tool_result"))
     {
-        return None;
+        return Ok(None);
     }
 
-    let mut parts = Vec::new();
-    for item in items {
-        match item.get("type").and_then(Value::as_str).unwrap_or_default() {
-            "text" => {
-                if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    parts.push(text.to_string());
-                }
-            }
-            "image" if role == "user" => {
-                parts.push("[Image]".to_string());
-            }
-            _ => {}
-        }
-    }
-
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n\n"))
-    }
+    let parts = items
+        .iter()
+        .filter_map(|item| match item.kind.get() {
+            Some("text") => item.text.get(),
+            Some("image") if role == "user" => Some("[Image]"),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
 }
 
 fn clean_claude_message_text(text: &str) -> String {

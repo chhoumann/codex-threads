@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::Serialize;
 
 use crate::claude::{
-    locate_claude_thread_file, parse_claude_thread_file, read_claude_session_index,
+    ClaudeSessionIndexEntry, claude_root, parse_claude_thread_file, read_claude_session_index,
     scan_claude_source_files,
 };
 use crate::cli::{
@@ -13,13 +13,15 @@ use crate::cli::{
     ThreadsSubcommand,
 };
 use crate::index::ThreadIndex;
+use crate::jsonl::archive_stem;
 use crate::model::{
     AuthStatus, DoctorReport, EventsReport, IndexStatus, MessageContextReport, MessageSearchReport,
-    RawSessionReport, ResolveReport, SourceStatus, SyncReport, ThreadReadReport,
+    ParsedThread, RawSessionReport, ResolveReport, SourceStatus, SyncReport, ThreadReadReport,
+    ThreadSummary,
 };
 use crate::session::{
-    infer_thread_id_from_path, load_raw_records, locate_thread_file, parse_thread_file,
-    read_session_index, scan_source_files, summarize_thread,
+    SourceFile, TitleMap, codex_roots, load_raw_records, parse_thread_file, read_session_index,
+    scan_source_files, summarize_thread,
 };
 
 pub struct AppPaths {
@@ -124,18 +126,17 @@ fn app_paths(cli: &Cli) -> Result<AppPaths, CliError> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| CliError::new("missing_home", "HOME is not set"))?;
-    let codex_home = cli
-        .codex_home
-        .as_deref()
-        .map(ToOwned::to_owned)
-        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-        .unwrap_or_else(|| home.join(".codex"));
-    let claude_home = cli
-        .claude_home
-        .as_deref()
-        .map(ToOwned::to_owned)
-        .or_else(|| std::env::var_os("CLAUDE_HOME").map(PathBuf::from))
-        .unwrap_or_else(|| home.join(".claude"));
+    // Indexed paths must not depend on the working directory, and sync only prunes
+    // threads under the homes it scanned.
+    let source_home = |flag: &Option<PathBuf>, var, default| {
+        let path = flag
+            .clone()
+            .or_else(|| std::env::var_os(var).map(PathBuf::from))
+            .unwrap_or_else(|| home.join(default));
+        std::path::absolute(path).map_err(anyhow::Error::from)
+    };
+    let codex_home = source_home(&cli.codex_home, "CODEX_HOME", ".codex")?;
+    let claude_home = source_home(&cli.claude_home, "CLAUDE_HOME", ".claude")?;
     let cli_home = home.join(".codex-threads");
     let index_path = cli_home.join("index.sqlite");
     Ok(AppPaths {
@@ -211,72 +212,80 @@ fn doctor(paths: &AppPaths) -> Result<DoctorReport> {
 }
 
 fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
+    // Snapshot before reading the filesystem. Sync only judges threads indexed before its
+    // scan, because another process may index archives this scan does not see.
+    let indexed_files = ThreadIndex::indexed_files(&paths.index_path)?;
+
     let mut source_files = Vec::new();
-    let mut title_map = Default::default();
-    let mut claude_title_map = Default::default();
+    let mut roots = Vec::new();
+    let mut warnings = Vec::new();
+    let mut titles = Titles::default();
     if paths.source.providers().contains(&"codex") {
-        title_map = read_session_index(&paths.codex_home)?;
+        let (codex_titles, skipped) = read_session_index(&paths.codex_home)?;
+        titles.codex = codex_titles;
+        warnings.extend(skipped);
         source_files.extend(scan_source_files(&paths.codex_home)?);
+        roots.extend(codex_roots(&paths.codex_home).map(|(root, _)| root));
     }
     if paths.source.providers().contains(&"claude") {
-        claude_title_map = read_claude_session_index(&paths.claude_home)?;
+        titles.claude = read_claude_session_index(&paths.claude_home)?;
         source_files.extend(scan_claude_source_files(&paths.claude_home)?);
+        roots.push(claude_root(&paths.claude_home));
     }
     source_files.sort_by(|a, b| a.path.cmp(&b.path));
 
     let index = ThreadIndex::open(&paths.index_path)?;
-    let tx = index.begin_sync(rebuild, paths.source.provider_filter())?;
-    let indexed_files = index.indexed_files_for_providers(paths.source.providers())?;
     let mut indexed_threads = 0;
     let mut indexed_messages = 0;
     let mut updated_threads = 0;
     let mut skipped_threads = 0;
     let mut live_paths = HashSet::new();
 
+    // Each thread commits on its own, so other processes can read and write in between.
+    // Pruning waits until every archive has been read; a failure leaves all threads in place.
     for source_file in &source_files {
         let path_str = source_file.path.display().to_string();
 
-        let should_skip = indexed_files
-            .get(&path_str)
-            .map(|state| {
+        let unchanged = !rebuild
+            && indexed_files.get(&path_str).is_some_and(|state| {
                 state.size == source_file.size && state.mtime_secs == source_file.mtime_secs
-            })
-            .unwrap_or(false);
-        if should_skip {
-            live_paths.insert(path_str.clone());
+            });
+        if unchanged {
+            live_paths.insert(path_str);
             skipped_threads += 1;
             continue;
         }
 
-        let parsed = match source_file.provider {
-            "codex" => parse_thread_file(
-                &source_file.path,
-                source_file.source_kind,
-                infer_title_override(&title_map, &source_file.path),
-            )?,
-            "claude" => parse_claude_thread_file(
-                &source_file.path,
-                infer_claude_title_override(&claude_title_map, &source_file.path),
-            )?,
-            provider => {
-                anyhow::bail!("unsupported source provider: {provider}");
-            }
-        };
+        let mut parsed = parse_source_file(source_file, &titles)?;
+        warnings.extend(parsed.skipped.take());
         if parsed.messages.is_empty() {
             skipped_threads += 1;
             continue;
         }
-        live_paths.insert(path_str.clone());
+        live_paths.insert(path_str);
         indexed_messages += parsed.messages.len();
         index.upsert_thread(&parsed, source_file.size, source_file.mtime_secs)?;
         indexed_threads += 1;
         updated_threads += 1;
     }
 
-    let removed_threads = index.remove_missing_paths(&live_paths, paths.source.providers())?;
+    // Leave other homes alone. Relative paths predate absolute homes and cannot be read from
+    // another directory, so any sync of their provider drops them.
+    let stale_paths = indexed_files
+        .iter()
+        .filter(|(path, state)| {
+            let archive = Path::new(path);
+            !live_paths.contains(*path)
+                && if archive.is_relative() {
+                    paths.source.providers().contains(&state.provider.as_str())
+                } else {
+                    roots.iter().any(|root| archive.starts_with(root))
+                }
+        })
+        .map(|(path, _)| path.as_str())
+        .collect::<Vec<_>>();
     let last_sync = iso_timestamp();
-    index.set_metadata("last_sync", &last_sync)?;
-    tx.commit()?;
+    let removed_threads = index.finish_sync(&stale_paths, &last_sync)?;
 
     Ok(SyncReport {
         ok: true,
@@ -289,24 +298,29 @@ fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
         removed_threads,
         last_sync,
         index_path: paths.index_path.display().to_string(),
+        warnings,
     })
 }
 
-fn infer_title_override<'a>(
-    title_map: &'a std::collections::HashMap<String, (String, Option<String>)>,
-    path: &Path,
-) -> Option<&'a (String, Option<String>)> {
-    let file_name = path.file_name()?.to_str()?;
-    let thread_id = infer_thread_id_from_path(Path::new(file_name))?;
-    title_map.get(thread_id.as_str())
+#[derive(Default)]
+struct Titles {
+    codex: TitleMap,
+    claude: HashMap<String, ClaudeSessionIndexEntry>,
 }
 
-fn infer_claude_title_override<'a>(
-    title_map: &'a std::collections::HashMap<String, crate::claude::ClaudeSessionIndexEntry>,
-    path: &Path,
-) -> Option<&'a crate::claude::ClaudeSessionIndexEntry> {
-    let session_id = path.file_stem()?.to_str()?;
-    title_map.get(session_id)
+fn parse_source_file(file: &SourceFile, titles: &Titles) -> Result<ParsedThread> {
+    match file.provider {
+        "codex" => parse_thread_file(
+            &file.path,
+            file.source_kind,
+            titles.codex.get(&file.thread_id),
+        ),
+        "claude" => parse_claude_thread_file(
+            &file.path,
+            archive_stem(&file.path).and_then(|id| titles.claude.get(id)),
+        ),
+        provider => anyhow::bail!("unsupported source provider: {provider}"),
+    }
 }
 
 fn resolve_thread_report(
@@ -355,28 +369,29 @@ fn resolve_message_context(
 }
 
 fn read_thread_report(paths: &AppPaths, thread_id: &str) -> Result<ThreadReadReport, CliError> {
-    let trimmed = thread_id.trim();
-    if trimmed.is_empty() {
-        return Err(CliError::new(
-            "not_found",
-            format!("thread not found: {thread_id}"),
-        ));
-    }
-    if paths.index_path.try_exists().map_err(anyhow::Error::from)? {
-        let index = ThreadIndex::open(&paths.index_path)?;
-        for candidate in thread_id_candidates(paths.source, trimmed) {
-            if let Some(report) = index.read_thread(paths.source.provider_filter(), &candidate)? {
-                return Ok(report);
+    let index = existing_index(paths)?;
+    match find_thread(paths, index.as_ref(), thread_id)? {
+        Found::Indexed(thread) => {
+            let messages = index
+                .as_ref()
+                .map(|index| index.thread_messages(&thread.thread_id))
+                .transpose()?
+                .unwrap_or_default();
+            Ok(ThreadReadReport { thread, messages })
+        }
+        Found::OnDisk(file) => {
+            let mut titles = Titles::default();
+            match file.provider {
+                "codex" => titles.codex = read_session_index(&paths.codex_home)?.0,
+                _ => titles.claude = read_claude_session_index(&paths.claude_home)?,
             }
+            let parsed = parse_source_file(&file, &titles)?;
+            Ok(ThreadReadReport {
+                thread: summarize_thread(&parsed),
+                messages: parsed.messages,
+            })
         }
     }
-
-    let parsed = locate_and_parse_thread(paths, trimmed)?
-        .ok_or_else(|| CliError::new("not_found", format!("thread not found: {thread_id}")))?;
-    Ok(ThreadReadReport {
-        thread: summarize_thread(&parsed),
-        messages: parsed.messages,
-    })
 }
 
 fn read_events_report(
@@ -399,12 +414,7 @@ fn raw_session_report(
     limit: Option<usize>,
 ) -> Result<RawSessionReport, CliError> {
     let path = thread_path(paths, thread_id)?;
-    let mut records = load_raw_records(&path)?;
-    if let Some(limit) = limit
-        && records.len() > limit
-    {
-        records = records.split_off(records.len() - limit);
-    }
+    let records = load_raw_records(&path, limit)?;
     Ok(RawSessionReport {
         thread_id: thread_id.to_string(),
         path: path.display().to_string(),
@@ -413,70 +423,102 @@ fn raw_session_report(
     })
 }
 
-fn locate_and_parse_thread(
-    paths: &AppPaths,
-    thread_id: &str,
-) -> Result<Option<crate::model::ParsedThread>> {
-    if paths.source.providers().contains(&"codex")
-        && let Some((path, source_kind)) = locate_thread_file(&paths.codex_home, thread_id)?
-    {
-        let title_map = read_session_index(&paths.codex_home)?;
-        let canonical_id = infer_thread_id_from_path(&path);
-        let parsed = parse_thread_file(
-            &path,
-            source_kind,
-            canonical_id.as_deref().and_then(|id| title_map.get(id)),
-        )?;
-        return Ok(Some(parsed));
+fn thread_path(paths: &AppPaths, thread_id: &str) -> Result<PathBuf, CliError> {
+    let index = existing_index(paths)?;
+    match find_thread(paths, index.as_ref(), thread_id)? {
+        Found::OnDisk(file) => Ok(file.path),
+        Found::Indexed(thread) => {
+            let path = PathBuf::from(&thread.path);
+            if path.try_exists().map_err(anyhow::Error::from)? {
+                return Ok(path);
+            }
+            // Codex compresses and archives rollouts after they were indexed.
+            source_files(paths)?
+                .into_iter()
+                .find(|file| file.thread_id == thread.thread_id)
+                .map(|file| file.path)
+                .ok_or_else(|| not_found(thread_id))
+        }
     }
-
-    if paths.source.providers().contains(&"claude")
-        && let Some(path) = locate_claude_thread_file(&paths.claude_home, thread_id)?
-    {
-        let title_map = read_claude_session_index(&paths.claude_home)?;
-        let parsed =
-            parse_claude_thread_file(&path, infer_claude_title_override(&title_map, &path))?;
-        return Ok(Some(parsed));
-    }
-
-    Ok(None)
 }
 
-fn thread_path(paths: &AppPaths, thread_id: &str) -> Result<PathBuf, CliError> {
-    let trimmed = thread_id.trim();
+enum Found {
+    Indexed(ThreadSummary),
+    OnDisk(SourceFile),
+}
+
+/// Finds the one thread `query` names: an exact thread ID, or a prefix of exactly one.
+/// Archives that have not been synced yet count too.
+fn find_thread(
+    paths: &AppPaths,
+    index: Option<&ThreadIndex>,
+    query: &str,
+) -> Result<Found, CliError> {
+    let trimmed = query.trim();
     if trimmed.is_empty() {
-        return Err(CliError::new(
-            "not_found",
-            format!("thread not found: {thread_id}"),
-        ));
+        return Err(not_found(query));
     }
-    if paths.index_path.try_exists().map_err(anyhow::Error::from)? {
-        let index = ThreadIndex::open(&paths.index_path)?;
-        for candidate in thread_id_candidates(paths.source, trimmed) {
-            if let Some(thread) = index.get_thread(paths.source.provider_filter(), &candidate)? {
-                let path = PathBuf::from(thread.path);
-                if path.try_exists().map_err(anyhow::Error::from)? {
-                    return Ok(path);
-                }
+    let candidates = thread_id_candidates(paths.source, trimmed);
+    let provider = paths.source.provider_filter();
+    if let Some(index) = index {
+        for candidate in &candidates {
+            if let Some(thread) = index.get_thread(provider, candidate)? {
+                return Ok(Found::Indexed(thread));
             }
         }
     }
-    locate_thread_path(paths, trimmed)?
-        .ok_or_else(|| CliError::new("not_found", format!("thread not found: {thread_id}")))
+    let mut files = source_files(paths)?;
+    for candidate in &candidates {
+        if let Some(position) = files.iter().position(|file| &file.thread_id == candidate) {
+            return Ok(Found::OnDisk(files.swap_remove(position)));
+        }
+    }
+
+    let mut indexed = match index {
+        Some(index) => index.threads_with_id_prefix(provider, &candidates)?,
+        None => Vec::new(),
+    };
+    files.retain(|file| {
+        candidates
+            .iter()
+            .any(|candidate| file.thread_id.starts_with(candidate.as_str()))
+            && !indexed
+                .iter()
+                .any(|thread| thread.thread_id == file.thread_id)
+    });
+    let count = indexed.len() + files.len();
+    if count > 1 {
+        return Err(ambiguous(query, count));
+    }
+    indexed
+        .pop()
+        .map(Found::Indexed)
+        .or_else(|| files.pop().map(Found::OnDisk))
+        .ok_or_else(|| not_found(query))
 }
 
-fn locate_thread_path(paths: &AppPaths, thread_id: &str) -> Result<Option<PathBuf>> {
-    if paths.source.providers().contains(&"codex")
-        && let Some((path, _)) = locate_thread_file(&paths.codex_home, thread_id)?
-    {
-        return Ok(Some(path));
+fn source_files(paths: &AppPaths) -> Result<Vec<SourceFile>> {
+    let mut files = Vec::new();
+    if paths.source.providers().contains(&"codex") {
+        files.extend(scan_source_files(&paths.codex_home)?);
     }
-    if paths.source.providers().contains(&"claude")
-        && let Some(path) = locate_claude_thread_file(&paths.claude_home, thread_id)?
-    {
-        return Ok(Some(path));
+    if paths.source.providers().contains(&"claude") {
+        files.extend(scan_claude_source_files(&paths.claude_home)?);
     }
-    Ok(None)
+    Ok(files)
+}
+
+fn not_found(query: &str) -> CliError {
+    CliError::new("not_found", format!("thread not found: {query}"))
+}
+
+fn ambiguous(query: &str, count: usize) -> CliError {
+    CliError::new(
+        "ambiguous_thread_id",
+        format!(
+            "thread ID prefix {query} matches {count} threads; use more characters or `threads resolve`"
+        ),
+    )
 }
 
 fn thread_id_candidates(source: SourceSelection, thread_id: &str) -> Vec<String> {
@@ -496,6 +538,14 @@ fn message_id_candidates(source: SourceSelection, message_id: &str) -> Vec<Strin
         candidates.push(format!("claude:{message_id}"));
     }
     candidates
+}
+
+/// Opens the index only if a sync has created it.
+fn existing_index(paths: &AppPaths) -> Result<Option<ThreadIndex>, CliError> {
+    if !paths.index_path.try_exists().map_err(anyhow::Error::from)? {
+        return Ok(None);
+    }
+    Ok(Some(ThreadIndex::open(&paths.index_path)?))
 }
 
 fn open_index(paths: &AppPaths) -> Result<ThreadIndex, CliError> {
@@ -556,7 +606,7 @@ fn render_doctor(report: &DoctorReport) -> String {
 }
 
 fn render_sync(report: &SyncReport) -> String {
-    format!(
+    let mut text = format!(
         "synced {} files: {} updated ({} messages), {} skipped, {} removed\nindex: {}",
         report.scanned_files,
         report.updated_threads,
@@ -564,7 +614,14 @@ fn render_sync(report: &SyncReport) -> String {
         report.skipped_threads,
         report.removed_threads,
         report.index_path,
-    )
+    );
+    for warning in &report.warnings {
+        text.push_str(&format!(
+            "\nwarning: skipped {} unreadable line(s) in {} (first at line {}: {})",
+            warning.lines, warning.path, warning.first_line, warning.error
+        ));
+    }
+    text
 }
 
 fn render_threads_list(threads: &[crate::model::ThreadSummary]) -> String {

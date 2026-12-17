@@ -2,6 +2,7 @@ mod app;
 mod claude;
 mod cli;
 mod index;
+mod jsonl;
 mod model;
 mod session;
 
