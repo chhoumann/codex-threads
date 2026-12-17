@@ -163,7 +163,7 @@ impl ThreadIndex {
 
     /// Provider, size and mtime of every archive indexed at `path`, keyed by path. Reads
     /// without creating or upgrading the index, so it never waits on another process's
-    /// upgrade. An index that does not exist yet or is not upgraded yet reads as empty.
+    /// upgrade. Upgrades keep the threads table, so an older schema reads the same way.
     pub fn indexed_files(path: &Path) -> Result<HashMap<String, IndexedFileState>> {
         if !path.try_exists()? {
             return Ok(HashMap::new());
@@ -171,11 +171,18 @@ impl ThreadIndex {
         let conn =
             Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        if conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 0 {
+        if !conn.table_exists(None, "threads")? {
             return Ok(HashMap::new());
         }
-        let mut stmt =
-            conn.prepare("SELECT path, provider, file_size, file_mtime_secs FROM threads")?;
+        // Indexes from before Claude support only held Codex threads.
+        let provider = if conn.column_exists(None, "threads", "provider")? {
+            "provider"
+        } else {
+            "'codex'"
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT path, {provider}, file_size, file_mtime_secs FROM threads"
+        ))?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get(0)?,

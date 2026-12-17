@@ -1137,3 +1137,31 @@ fn sync_scans_while_another_process_upgrades_the_index() {
     );
     assert_eq!(hits(home, "cobalt"), 1);
 }
+
+#[test]
+fn first_sync_of_a_legacy_index_prunes_deleted_archives() {
+    let home = tempdir().unwrap();
+    let home = home.path();
+    let dir = home.join(".codex-threads");
+    fs::create_dir(&dir).unwrap();
+    let gone = home.join(".codex/sessions/gone.jsonl");
+    // The oldest schema, before threads had a provider column.
+    rusqlite::Connection::open(dir.join("index.sqlite"))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE threads (
+                thread_id TEXT PRIMARY KEY, title TEXT NOT NULL, updated_at TEXT,
+                source_kind TEXT NOT NULL, path TEXT NOT NULL UNIQUE, cwd TEXT,
+                session_timestamp TEXT, originator TEXT, source TEXT, cli_version TEXT,
+                message_count INTEGER NOT NULL, user_message_count INTEGER NOT NULL,
+                assistant_message_count INTEGER NOT NULL, file_size INTEGER NOT NULL,
+                file_mtime_secs INTEGER NOT NULL
+             );
+             INSERT INTO threads VALUES
+                ('gone', 'Gone', NULL, 'live', '{}', NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 1, 1);",
+            gone.display()
+        ))
+        .unwrap();
+    assert_eq!(cli(home, &["sync"], 0)["removed_threads"], 1);
+    assert_eq!(cli(home, &["threads", "list"], 0), serde_json::json!([]));
+}
