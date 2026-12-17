@@ -16,6 +16,7 @@ pub struct ThreadIndex {
 
 #[derive(Debug, Clone)]
 pub struct IndexedFileState {
+    pub provider: String,
     pub size: u64,
     pub mtime_secs: i64,
 }
@@ -160,17 +161,18 @@ impl ThreadIndex {
         Ok(())
     }
 
-    /// Size and mtime of every indexed archive, keyed by path.
+    /// Provider, size and mtime of every indexed archive, keyed by path.
     pub fn indexed_files(&self) -> Result<HashMap<String, IndexedFileState>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT path, file_size, file_mtime_secs FROM threads")?;
+            .prepare("SELECT path, provider, file_size, file_mtime_secs FROM threads")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get(0)?,
                 IndexedFileState {
-                    size: row.get::<_, i64>(1)? as u64,
-                    mtime_secs: row.get(2)?,
+                    provider: row.get(1)?,
+                    size: row.get::<_, i64>(2)? as u64,
+                    mtime_secs: row.get(3)?,
                 },
             ))
         })?;

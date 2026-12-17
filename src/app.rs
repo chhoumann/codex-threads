@@ -212,6 +212,11 @@ fn doctor(paths: &AppPaths) -> Result<DoctorReport> {
 }
 
 fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
+    // Snapshot before reading the filesystem. Sync only judges threads indexed before its
+    // scan, because another process may index archives this scan does not see.
+    let index = ThreadIndex::open(&paths.index_path)?;
+    let indexed_files = index.indexed_files()?;
+
     let mut source_files = Vec::new();
     let mut roots = Vec::new();
     let mut warnings = Vec::new();
@@ -230,8 +235,6 @@ fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
     }
     source_files.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let index = ThreadIndex::open(&paths.index_path)?;
-    let indexed_files = index.indexed_files()?;
     let mut indexed_threads = 0;
     let mut indexed_messages = 0;
     let mut updated_threads = 0;
@@ -266,17 +269,20 @@ fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
         updated_threads += 1;
     }
 
-    // Judge only threads that were indexed when this sync started, since another process may
-    // have indexed archives that appeared after the scan. Leave other homes alone. Relative
-    // paths predate absolute homes and cannot be read from another directory.
+    // Leave other homes alone. Relative paths predate absolute homes and cannot be read from
+    // another directory, so any sync of their provider drops them.
     let stale_paths = indexed_files
-        .keys()
-        .map(String::as_str)
-        .filter(|path| {
+        .iter()
+        .filter(|(path, state)| {
             let archive = Path::new(path);
             !live_paths.contains(*path)
-                && (archive.is_relative() || roots.iter().any(|root| archive.starts_with(root)))
+                && if archive.is_relative() {
+                    paths.source.providers().contains(&state.provider.as_str())
+                } else {
+                    roots.iter().any(|root| archive.starts_with(root))
+                }
         })
+        .map(|(path, _)| path.as_str())
         .collect::<Vec<_>>();
     let last_sync = iso_timestamp();
     let removed_threads = index.finish_sync(&stale_paths, &last_sync)?;

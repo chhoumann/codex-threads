@@ -973,7 +973,7 @@ fn sync_keeps_threads_indexed_after_its_scan() {
 }
 
 #[test]
-fn sync_drops_threads_indexed_under_relative_paths() {
+fn sync_drops_relative_paths_only_for_the_selected_source() {
     let home = indexed_home();
     let home = home.path();
     let index = rusqlite::Connection::open(home.join(".codex-threads/index.sqlite")).unwrap();
@@ -981,12 +981,96 @@ fn sync_drops_threads_indexed_under_relative_paths() {
         .execute_batch(
             "INSERT INTO threads (thread_id, provider, title, source_kind, path, message_count,
              user_message_count, assistant_message_count, file_size, file_mtime_secs)
-             VALUES ('relative', 'codex', 'relative', 'live', 'home/sessions/gone.jsonl', 0, 0, 0, 1, 1)",
+             VALUES ('relative', 'codex', 'relative', 'live', 'home/sessions/gone.jsonl', 0, 0, 0, 1, 1),
+                    ('claude:relative', 'claude', 'relative', 'project', 'home/projects/p/gone.jsonl', 0, 0, 0, 1, 1)",
         )
         .unwrap();
-    assert_eq!(cli(home, &["sync"], 0)["removed_threads"], 1);
+    let ids = || {
+        let list = cli(home, &["threads", "list"], 0);
+        let mut ids = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|thread| thread["thread_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    };
+    let report = cli(home, &["--source", "claude", "sync"], 0);
     assert_eq!(
-        cli(home, &["threads", "list"], 0).as_array().unwrap().len(),
-        2
+        report["removed_threads"], 1,
+        "a Claude sync pruned Codex threads"
+    );
+    assert_eq!(ids(), ["claude:example", "codexid", "relative"]);
+    assert_eq!(
+        cli(home, &["--source", "codex", "sync"], 0)["removed_threads"],
+        1
+    );
+    assert_eq!(ids(), ["claude:example", "codexid"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_keeps_threads_indexed_while_it_scans() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let home = indexed_home();
+    let home = home.path();
+    // Sync reads the session index before walking the archives. A FIFO holds it there.
+    let session_index = home.join(".codex/session_index.jsonl");
+    let fifo = std::ffi::CString::new(session_index.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let sync = Command::new(env!("CARGO_BIN_EXE_codex-threads"))
+        .env("HOME", home)
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_HOME")
+        .args(["--json", "sync"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A non-blocking open for writing succeeds once the sync has opened the FIFO to read.
+    let started = std::time::Instant::now();
+    let mut writer = loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&session_index)
+        {
+            Ok(writer) => break writer,
+            Err(_) if started.elapsed() < std::time::Duration::from_secs(30) => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Err(error) => panic!("sync never read the session index: {error}"),
+        }
+    };
+    // Another process indexes a thread whose archive this scan will not see.
+    let late = home.join(".codex/sessions/month/late.jsonl");
+    rusqlite::Connection::open(home.join(".codex-threads/index.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO threads (thread_id, provider, title, source_kind, path, message_count,
+             user_message_count, assistant_message_count, file_size, file_mtime_secs)
+             VALUES ('late', 'codex', 'late', 'live', ?1, 0, 0, 0, 1, 1)",
+            [late.to_str().unwrap()],
+        )
+        .unwrap();
+    std::io::Write::write_all(
+        &mut writer,
+        b"{\"id\":\"codexid\",\"thread_name\":\"Cobalt\"}\n",
+    )
+    .unwrap();
+    drop(writer);
+
+    let output = sync.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["removed_threads"], 0,
+        "sync pruned a thread indexed during its scan"
+    );
+    assert!(
+        cli(home, &["threads", "list"], 0)
+            .to_string()
+            .contains("\"late\"")
     );
 }
