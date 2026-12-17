@@ -214,8 +214,7 @@ fn doctor(paths: &AppPaths) -> Result<DoctorReport> {
 fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
     // Snapshot before reading the filesystem. Sync only judges threads indexed before its
     // scan, because another process may index archives this scan does not see.
-    let index = ThreadIndex::open(&paths.index_path)?;
-    let indexed_files = index.indexed_files()?;
+    let indexed_files = ThreadIndex::indexed_files(&paths.index_path)?;
 
     let mut source_files = Vec::new();
     let mut roots = Vec::new();
@@ -235,6 +234,7 @@ fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
     }
     source_files.sort_by(|a, b| a.path.cmp(&b.path));
 
+    let index = ThreadIndex::open(&paths.index_path)?;
     let mut indexed_threads = 0;
     let mut indexed_messages = 0;
     let mut updated_threads = 0;

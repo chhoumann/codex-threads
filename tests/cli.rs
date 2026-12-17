@@ -1074,3 +1074,66 @@ fn sync_keeps_threads_indexed_while_it_scans() {
             .contains("\"late\"")
     );
 }
+
+#[test]
+fn failed_first_sync_creates_no_index() {
+    let home = tempdir().unwrap();
+    let home = home.path();
+    fs::create_dir(home.join(".claude")).unwrap();
+    fs::write(home.join(".claude/projects"), "").unwrap();
+    cli(home, &["sync"], 1);
+    assert!(
+        !home.join(".codex-threads/index.sqlite").exists(),
+        "a failed sync created an empty index"
+    );
+    assert_eq!(
+        cli(home, &["threads", "list"], 1)["error"]["code"],
+        "index_missing"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_scans_while_another_process_upgrades_the_index() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let home = indexed_home();
+    let home = home.path();
+    let db = home.join(".codex-threads/index.sqlite");
+    fs::remove_file(&db).unwrap();
+    // An index that still needs its schema, locked by a long upgrade.
+    let upgrade = rusqlite::Connection::open(&db).unwrap();
+    upgrade
+        .execute_batch("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE; CREATE TABLE pending (x);")
+        .unwrap();
+
+    let session_index = home.join(".codex/session_index.jsonl");
+    let fifo = std::ffi::CString::new(session_index.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let sync = Command::new(env!("CARGO_BIN_EXE_codex-threads"))
+        .env("HOME", home)
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_HOME")
+        .args(["--json", "sync"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Keep the lock past the busy timeout while the sync is still reading archives.
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    upgrade.execute_batch("ROLLBACK").unwrap();
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&session_index)
+        .expect("sync stopped before reading the session index");
+    std::io::Write::write_all(&mut writer, b"\n").unwrap();
+    drop(writer);
+
+    let output = sync.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(hits(home, "cobalt"), 1);
+}

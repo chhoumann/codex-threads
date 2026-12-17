@@ -161,11 +161,21 @@ impl ThreadIndex {
         Ok(())
     }
 
-    /// Provider, size and mtime of every indexed archive, keyed by path.
-    pub fn indexed_files(&self) -> Result<HashMap<String, IndexedFileState>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT path, provider, file_size, file_mtime_secs FROM threads")?;
+    /// Provider, size and mtime of every archive indexed at `path`, keyed by path. Reads
+    /// without creating or upgrading the index, so it never waits on another process's
+    /// upgrade. An index that does not exist yet or is not upgraded yet reads as empty.
+    pub fn indexed_files(path: &Path) -> Result<HashMap<String, IndexedFileState>> {
+        if !path.try_exists()? {
+            return Ok(HashMap::new());
+        }
+        let conn =
+            Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        if conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 0 {
+            return Ok(HashMap::new());
+        }
+        let mut stmt =
+            conn.prepare("SELECT path, provider, file_size, file_mtime_secs FROM threads")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get(0)?,
