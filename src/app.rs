@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::Serialize;
@@ -266,8 +266,20 @@ fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
         updated_threads += 1;
     }
 
+    // Judge only threads that were indexed when this sync started, since another process may
+    // have indexed archives that appeared after the scan. Leave other homes alone. Relative
+    // paths predate absolute homes and cannot be read from another directory.
+    let stale_paths = indexed_files
+        .keys()
+        .map(String::as_str)
+        .filter(|path| {
+            let archive = Path::new(path);
+            !live_paths.contains(*path)
+                && (archive.is_relative() || roots.iter().any(|root| archive.starts_with(root)))
+        })
+        .collect::<Vec<_>>();
     let last_sync = iso_timestamp();
-    let removed_threads = index.finish_sync(&roots, &live_paths, &last_sync)?;
+    let removed_threads = index.finish_sync(&stale_paths, &last_sync)?;
 
     Ok(SyncReport {
         ok: true,
@@ -415,7 +427,9 @@ fn thread_path(paths: &AppPaths, thread_id: &str) -> Result<PathBuf, CliError> {
                 return Ok(path);
             }
             // Codex compresses and archives rollouts after they were indexed.
-            find_on_disk(paths, thread_id, &[thread.thread_id])?
+            source_files(paths)?
+                .into_iter()
+                .find(|file| file.thread_id == thread.thread_id)
                 .map(|file| file.path)
                 .ok_or_else(|| not_found(thread_id))
         }
@@ -428,7 +442,7 @@ enum Found {
 }
 
 /// Finds the one thread `query` names: an exact thread ID, or a prefix of exactly one.
-/// Archives that have not been synced yet are found on disk.
+/// Archives that have not been synced yet count too.
 fn find_thread(
     paths: &AppPaths,
     index: Option<&ThreadIndex>,
@@ -439,30 +453,45 @@ fn find_thread(
         return Err(not_found(query));
     }
     let candidates = thread_id_candidates(paths.source, trimmed);
+    let provider = paths.source.provider_filter();
     if let Some(index) = index {
-        let provider = paths.source.provider_filter();
         for candidate in &candidates {
             if let Some(thread) = index.get_thread(provider, candidate)? {
                 return Ok(Found::Indexed(thread));
             }
         }
-        let mut threads = index.threads_with_id_prefix(provider, &candidates)?;
-        match threads.len() {
-            0 => {}
-            1 => return Ok(Found::Indexed(threads.remove(0))),
-            count => return Err(ambiguous(query, count)),
+    }
+    let mut files = source_files(paths)?;
+    for candidate in &candidates {
+        if let Some(position) = files.iter().position(|file| &file.thread_id == candidate) {
+            return Ok(Found::OnDisk(files.swap_remove(position)));
         }
     }
-    find_on_disk(paths, query, &candidates)?
-        .map(Found::OnDisk)
+
+    let mut indexed = match index {
+        Some(index) => index.threads_with_id_prefix(provider, &candidates)?,
+        None => Vec::new(),
+    };
+    files.retain(|file| {
+        candidates
+            .iter()
+            .any(|candidate| file.thread_id.starts_with(candidate.as_str()))
+            && !indexed
+                .iter()
+                .any(|thread| thread.thread_id == file.thread_id)
+    });
+    let count = indexed.len() + files.len();
+    if count > 1 {
+        return Err(ambiguous(query, count));
+    }
+    indexed
+        .pop()
+        .map(Found::Indexed)
+        .or_else(|| files.pop().map(Found::OnDisk))
         .ok_or_else(|| not_found(query))
 }
 
-fn find_on_disk(
-    paths: &AppPaths,
-    query: &str,
-    candidates: &[String],
-) -> Result<Option<SourceFile>, CliError> {
+fn source_files(paths: &AppPaths) -> Result<Vec<SourceFile>> {
     let mut files = Vec::new();
     if paths.source.providers().contains(&"codex") {
         files.extend(scan_source_files(&paths.codex_home)?);
@@ -470,20 +499,7 @@ fn find_on_disk(
     if paths.source.providers().contains(&"claude") {
         files.extend(scan_claude_source_files(&paths.claude_home)?);
     }
-    for candidate in candidates {
-        if let Some(index) = files.iter().position(|file| &file.thread_id == candidate) {
-            return Ok(Some(files.swap_remove(index)));
-        }
-    }
-    files.retain(|file| {
-        candidates
-            .iter()
-            .any(|candidate| file.thread_id.starts_with(candidate.as_str()))
-    });
-    match files.len() {
-        0 | 1 => Ok(files.pop()),
-        count => Err(ambiguous(query, count)),
-    }
+    Ok(files)
 }
 
 fn not_found(query: &str) -> CliError {

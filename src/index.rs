@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -266,30 +266,11 @@ impl ThreadIndex {
         Ok(())
     }
 
-    /// Removes threads whose archive lies under a scanned root but was not seen in the
-    /// scan, then records the sync time. Threads from other homes are left alone.
-    pub fn finish_sync(
-        &self,
-        roots: &[PathBuf],
-        live_paths: &HashSet<String>,
-        last_sync: &str,
-    ) -> Result<usize> {
+    /// Removes the threads indexed from `stale_paths` and records the sync time.
+    pub fn finish_sync(&self, stale_paths: &[&str], last_sync: &str) -> Result<usize> {
         let tx = self.write()?;
-        let stale = {
-            let mut stmt = tx.prepare("SELECT path FROM threads")?;
-            let paths = stmt
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            paths
-                .into_iter()
-                .filter(|path| {
-                    !live_paths.contains(path)
-                        && roots.iter().any(|root| Path::new(path).starts_with(root))
-                })
-                .collect::<Vec<_>>()
-        };
         let mut removed = 0;
-        for path in stale {
+        for path in stale_paths {
             removed += tx.execute("DELETE FROM threads WHERE path = ?1", [path])?;
         }
         tx.execute(
@@ -471,7 +452,7 @@ impl ThreadIndex {
 
         let resolved = matches.len() == 1;
         let resolved_thread_id = resolved.then(|| matches[0].thread_id.clone());
-        matches.truncate(limit);
+        matches.truncate(limit.max(usize::from(resolved)));
 
         Ok(ResolveReport {
             query: query.to_string(),
@@ -906,8 +887,7 @@ fn map_normalized_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Normalize
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use tempfile::tempdir;
 
@@ -1018,38 +998,6 @@ mod tests {
     }
 
     #[test]
-    fn pruning_only_touches_threads_under_scanned_roots() {
-        let index = ThreadIndex::open(Path::new(":memory:")).unwrap();
-        for (id, path) in [
-            ("seen", "/home/a/sessions/seen.jsonl"),
-            ("gone", "/home/a/sessions/gone.jsonl"),
-            ("sibling", "/home/a/sessions-old/sibling.jsonl"),
-            ("other", "/home/b/sessions/other.jsonl"),
-        ] {
-            index
-                .upsert_thread(&parsed_thread("codex", id, path), 10, 1)
-                .unwrap();
-        }
-
-        let live = HashSet::from(["/home/a/sessions/seen.jsonl".to_string()]);
-        let roots = [PathBuf::from("/home/a/sessions")];
-        assert_eq!(index.finish_sync(&roots, &live, "1").unwrap(), 1);
-
-        let mut left = index
-            .list_threads(None, 10)
-            .unwrap()
-            .into_iter()
-            .map(|thread| thread.thread_id)
-            .collect::<Vec<_>>();
-        left.sort();
-        assert_eq!(left, ["other", "seen", "sibling"]);
-        assert_eq!(
-            index.get_metadata("last_sync").unwrap().as_deref(),
-            Some("1")
-        );
-    }
-
-    #[test]
     fn resolve_counts_matches_beyond_the_limit() {
         let index = ThreadIndex::open(Path::new(":memory:")).unwrap();
         for id in ["one", "two"] {
@@ -1061,6 +1009,20 @@ mod tests {
         assert_eq!(report.matches.len(), 1);
         assert!(!report.resolved, "a truncated list resolved");
         assert_eq!(report.resolved_thread_id, None);
+
+        index
+            .upsert_thread(&parsed_thread("codex", "three", "/three.jsonl"), 10, 1)
+            .unwrap();
+        index
+            .conn
+            .execute(
+                "UPDATE threads SET title = 'unique' WHERE thread_id = 'three'",
+                [],
+            )
+            .unwrap();
+        let report = index.resolve_threads(None, "uniq", 0).unwrap();
+        assert!(report.resolved);
+        assert_eq!(report.matches.len(), 1, "a resolved report hid its thread");
 
         let report = index.resolve_threads(None, "title", 5).unwrap();
         assert_eq!((report.matches.len(), report.resolved), (2, false));

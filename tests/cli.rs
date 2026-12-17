@@ -888,3 +888,105 @@ fn syncing_custom_homes_keeps_threads_from_other_homes() {
     assert_eq!(threads_matching(home, "faraway"), 0);
     assert_eq!(threads_matching(home, "indigo"), 1);
 }
+
+#[test]
+fn thread_id_prefixes_consider_unsynced_archives() {
+    let home = tempdir().unwrap();
+    let home = home.path();
+    let dir = ".codex/sessions/2026/05/11";
+    write_rollout(
+        home,
+        dir,
+        "019e17c2-26fc-7991-b6f4-a74322c7d4e0",
+        "jsonl",
+        "alpha",
+    );
+    let project = home.join(".claude/projects/project");
+    fs::create_dir_all(&project).unwrap();
+    let line =
+        |text: &str| format!(r#"{{"type":"user","message":{{"role":"user","content":"{text}"}}}}"#);
+    fs::write(project.join("example2.jsonl"), line("indexed")).unwrap();
+    cli(home, &["sync"], 0);
+    write_rollout(
+        home,
+        dir,
+        "019e17c2-9eea-7c90-900f-64be49852db6",
+        "jsonl",
+        "beta",
+    );
+    fs::write(project.join("example.jsonl"), line("unsynced")).unwrap();
+
+    let error = cli(home, &["threads", "read", "019e17c2"], 1);
+    assert_eq!(
+        error["error"]["code"], "ambiguous_thread_id",
+        "an unsynced match was ignored"
+    );
+    let read = cli(home, &["threads", "read", "example"], 0);
+    assert_eq!(
+        read["thread"]["thread_id"], "claude:example",
+        "an exact unsynced ID lost to a prefix"
+    );
+}
+
+#[test]
+fn sync_keeps_threads_indexed_after_its_scan() {
+    let home = indexed_home();
+    let home = home.path();
+    let index = rusqlite::Connection::open(home.join(".codex-threads/index.sqlite")).unwrap();
+    index.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let sync = Command::new(env!("CARGO_BIN_EXE_codex-threads"))
+        .env("HOME", home)
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_HOME")
+        .args(["--json", "sync"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The sync scans, then waits for the lock to record its result. Meanwhile another
+    // process indexes an archive that appeared after the scan.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let late = home.join(".claude/projects/project/late.jsonl");
+    fs::write(
+        &late,
+        r#"{"type":"user","message":{"role":"user","content":"late"}}"#,
+    )
+    .unwrap();
+    index
+        .execute(
+            "INSERT INTO threads (thread_id, provider, title, source_kind, path, message_count,
+             user_message_count, assistant_message_count, file_size, file_mtime_secs)
+             VALUES ('claude:late', 'claude', 'late', 'project', ?1, 0, 0, 0, 1, 1)",
+            [late.to_str().unwrap()],
+        )
+        .unwrap();
+    index.execute_batch("COMMIT").unwrap();
+
+    let output = sync.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["removed_threads"], 0,
+        "sync pruned a thread it never saw"
+    );
+    let list = cli(home, &["threads", "list"], 0);
+    assert!(list.to_string().contains("claude:late"));
+}
+
+#[test]
+fn sync_drops_threads_indexed_under_relative_paths() {
+    let home = indexed_home();
+    let home = home.path();
+    let index = rusqlite::Connection::open(home.join(".codex-threads/index.sqlite")).unwrap();
+    index
+        .execute_batch(
+            "INSERT INTO threads (thread_id, provider, title, source_kind, path, message_count,
+             user_message_count, assistant_message_count, file_size, file_mtime_secs)
+             VALUES ('relative', 'codex', 'relative', 'live', 'home/sessions/gone.jsonl', 0, 0, 0, 1, 1)",
+        )
+        .unwrap();
+    assert_eq!(cli(home, &["sync"], 0)["removed_threads"], 1);
+    assert_eq!(
+        cli(home, &["threads", "list"], 0).as_array().unwrap().len(),
+        2
+    );
+}
