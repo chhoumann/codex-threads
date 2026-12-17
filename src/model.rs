@@ -47,6 +47,16 @@ pub struct SyncReport {
     pub removed_threads: usize,
     pub last_sync: String,
     pub index_path: String,
+    pub warnings: Vec<SkippedLines>,
+}
+
+/// Records skipped in one archive because they could not be parsed.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedLines {
+    pub path: String,
+    pub lines: usize,
+    pub first_line: usize,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -141,4 +151,5 @@ pub struct ParsedThread {
     pub originator: Option<String>,
     pub source: Option<String>,
     pub cli_version: Option<String>,
+    pub skipped: Option<SkippedLines>,
 }

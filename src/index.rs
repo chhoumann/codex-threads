@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::model::{
     MessageContextReport, MessageSearchHit, MessageSearchReport, NormalizedMessage, ParsedThread,
-    ResolveReport, ThreadReadReport, ThreadSummary,
+    ResolveReport, ThreadSummary,
 };
 
 pub struct ThreadIndex {
@@ -15,11 +16,13 @@ pub struct ThreadIndex {
 
 #[derive(Debug, Clone)]
 pub struct IndexedFileState {
-    pub path: String,
-    pub provider: String,
     pub size: u64,
     pub mtime_secs: i64,
 }
+
+/// Lets a sync or read wait out another process's write. Each write transaction covers
+/// one thread or the final prune, which stays well below this on real archives.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl ThreadIndex {
     pub fn open(path: &Path) -> Result<Self> {
@@ -29,6 +32,7 @@ impl ThreadIndex {
         }
         let conn =
             Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let mut index = Self { conn };
         index.init()?;
         Ok(index)
@@ -37,6 +41,9 @@ impl ThreadIndex {
     fn init(&mut self) -> Result<()> {
         self.conn
             .execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        // The index is a rebuildable cache. In WAL mode this only risks the latest commits on
+        // power loss, and it keeps one commit per thread cheap.
+        self.conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
         let version = |conn: &Connection| {
             conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
         };
@@ -153,74 +160,44 @@ impl ThreadIndex {
         Ok(())
     }
 
-    pub fn begin_sync(&self, rebuild: bool, provider: Option<&str>) -> Result<Transaction<'_>> {
-        let tx = self.conn.unchecked_transaction()?;
-        if rebuild {
-            if let Some(provider) = provider {
-                tx.execute("DELETE FROM threads WHERE provider = ?1", [provider])?;
-            } else {
-                tx.execute_batch("DELETE FROM threads;")?;
-            }
-        }
-        Ok(tx)
+    /// Size and mtime of every indexed archive, keyed by path.
+    pub fn indexed_files(&self) -> Result<HashMap<String, IndexedFileState>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, file_size, file_mtime_secs FROM threads")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                IndexedFileState {
+                    size: row.get::<_, i64>(1)? as u64,
+                    mtime_secs: row.get(2)?,
+                },
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
-    pub fn indexed_files(
-        &self,
-        provider_filter: Option<&str>,
-    ) -> Result<HashMap<String, IndexedFileState>> {
-        let (sql, provider) = match provider_filter {
-            Some(provider) => (
-                "SELECT path, provider, file_size, file_mtime_secs FROM threads WHERE provider = ?1",
-                Some(provider),
-            ),
-            None => (
-                "SELECT path, provider, file_size, file_mtime_secs FROM threads",
-                None,
-            ),
-        };
-        let mut files = HashMap::new();
-        let mut stmt = self.conn.prepare(sql)?;
-        if let Some(provider) = provider {
-            let rows = stmt.query_map(params![provider], map_indexed_file_state)?;
-            for row in rows {
-                let state = row?;
-                files.insert(state.path.clone(), state);
-            }
-        } else {
-            let rows = stmt.query_map([], map_indexed_file_state)?;
-            for row in rows {
-                let state = row?;
-                files.insert(state.path.clone(), state);
-            }
-        }
-        Ok(files)
-    }
-
-    pub fn indexed_files_for_providers(
-        &self,
-        providers: &[&str],
-    ) -> Result<HashMap<String, IndexedFileState>> {
-        if providers.len() == 1 {
-            return self.indexed_files(Some(providers[0]));
-        }
-        self.indexed_files(None)
-    }
-
-    fn remove_threads(&self, path: &str, thread_id: Option<&str>) -> Result<usize> {
-        Ok(self.conn.execute(
-            "DELETE FROM threads WHERE path = ?1 OR thread_id = ?2",
-            params![path, thread_id],
+    /// Writers take the lock up front. A deferred transaction that reads before writing can
+    /// fail with SQLITE_BUSY without waiting when another process commits in between.
+    fn write(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Immediate,
         )?)
     }
 
+    /// Replaces the thread and any other thread indexed from the same path, atomically.
     pub fn upsert_thread(
         &self,
         parsed: &ParsedThread,
         file_size: u64,
         file_mtime_secs: i64,
     ) -> Result<()> {
-        self.remove_threads(&parsed.path, Some(&parsed.thread_id))?;
+        let tx = self.write()?;
+        tx.execute(
+            "DELETE FROM threads WHERE path = ?1 OR thread_id = ?2",
+            params![parsed.path, parsed.thread_id],
+        )?;
 
         let user_message_count = parsed
             .messages
@@ -233,7 +210,7 @@ impl ThreadIndex {
             .filter(|msg| msg.role == "assistant")
             .count();
 
-        self.conn.execute(
+        tx.execute(
             r#"
             INSERT INTO threads (
                 thread_id, provider, title, updated_at, source_kind, path, cwd, session_timestamp,
@@ -261,55 +238,69 @@ impl ThreadIndex {
             ],
         )?;
 
-        let mut insert_message = self.conn.prepare(
-            "INSERT INTO messages (message_id, thread_id, ordinal, role, timestamp, text, preview)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )?;
-        for message in &parsed.messages {
-            insert_message
-                .execute(params![
-                    message.message_id,
-                    message.thread_id,
-                    message.ordinal as i64,
-                    message.role,
-                    message.timestamp,
-                    message.text,
-                    message.preview,
-                ])
-                .with_context(|| {
-                    format!(
-                        "failed to index message {} from {}",
-                        message.message_id, parsed.path
-                    )
-                })?;
+        {
+            let mut insert_message = tx.prepare(
+                "INSERT INTO messages (message_id, thread_id, ordinal, role, timestamp, text, preview)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for message in &parsed.messages {
+                insert_message
+                    .execute(params![
+                        message.message_id,
+                        message.thread_id,
+                        message.ordinal as i64,
+                        message.role,
+                        message.timestamp,
+                        message.text,
+                        message.preview,
+                    ])
+                    .with_context(|| {
+                        format!(
+                            "failed to index message {} from {}",
+                            message.message_id, parsed.path
+                        )
+                    })?;
+            }
         }
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn remove_missing_paths(
+    /// Removes threads whose archive lies under a scanned root but was not seen in the
+    /// scan, then records the sync time. Threads from other homes are left alone.
+    pub fn finish_sync(
         &self,
+        roots: &[PathBuf],
         live_paths: &HashSet<String>,
-        providers: &[&str],
+        last_sync: &str,
     ) -> Result<usize> {
-        let indexed = self.indexed_files_for_providers(providers)?;
+        let tx = self.write()?;
+        let stale = {
+            let mut stmt = tx.prepare("SELECT path FROM threads")?;
+            let paths = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            paths
+                .into_iter()
+                .filter(|path| {
+                    !live_paths.contains(path)
+                        && roots.iter().any(|root| Path::new(path).starts_with(root))
+                })
+                .collect::<Vec<_>>()
+        };
         let mut removed = 0;
-        for state in indexed.values().filter(|state| {
-            providers.contains(&state.provider.as_str()) && !live_paths.contains(&state.path)
-        }) {
-            removed += self.remove_threads(&state.path, None)?;
+        for path in stale {
+            removed += tx.execute("DELETE FROM threads WHERE path = ?1", [path])?;
         }
-        Ok(removed)
-    }
-
-    pub fn set_metadata(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.execute(
+        tx.execute(
             r#"
-            INSERT INTO metadata (key, value) VALUES (?1, ?2)
+            INSERT INTO metadata (key, value) VALUES ('last_sync', ?1)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             "#,
-            params![key, value],
+            [last_sync],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn get_metadata(&self, key: &str) -> Result<Option<String>> {
@@ -413,7 +404,8 @@ impl ThreadIndex {
         }
 
         let like = format!("%{}%", escape_like_pattern(&trimmed.to_lowercase()));
-        let limit_i64 = clamp_limit(limit);
+        // Fetch one extra row so a truncated list never looks like a unique match.
+        let limit_i64 = clamp_limit(limit.max(2));
         let mut matches = if let Some(provider) = provider_filter {
             let mut stmt = self.conn.prepare(
                 r#"
@@ -478,7 +470,8 @@ impl ThreadIndex {
         }
 
         let resolved = matches.len() == 1;
-        let resolved_thread_id = matches.first().map(|thread| thread.thread_id.clone());
+        let resolved_thread_id = resolved.then(|| matches[0].thread_id.clone());
+        matches.truncate(limit);
 
         Ok(ResolveReport {
             query: query.to_string(),
@@ -524,16 +517,30 @@ impl ThreadIndex {
         }
     }
 
-    pub fn read_thread(
+    /// Threads whose ID starts with any of `prefixes`.
+    pub fn threads_with_id_prefix(
         &self,
         provider_filter: Option<&str>,
-        thread_id: &str,
-    ) -> Result<Option<ThreadReadReport>> {
-        let Some(thread) = self.get_thread(provider_filter, thread_id)? else {
-            return Ok(None);
-        };
-        let messages = self.thread_messages(thread_id)?;
-        Ok(Some(ThreadReadReport { thread, messages }))
+        prefixes: &[String],
+    ) -> Result<Vec<ThreadSummary>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
+                   message_count, user_message_count, assistant_message_count
+            FROM threads
+            WHERE (?1 IS NULL OR provider = ?1) AND substr(thread_id, 1, length(?2)) = ?2
+            "#,
+        )?;
+        let mut threads = Vec::new();
+        for prefix in prefixes {
+            threads.extend(map_thread_rows(
+                &mut stmt,
+                params![provider_filter, prefix],
+            )?);
+        }
+        threads.sort_unstable_by(|a, b| a.thread_id.cmp(&b.thread_id));
+        threads.dedup_by(|a, b| a.thread_id == b.thread_id);
+        Ok(threads)
     }
 
     pub fn thread_messages(&self, thread_id: &str) -> Result<Vec<NormalizedMessage>> {
@@ -897,19 +904,10 @@ fn map_normalized_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Normalize
     })
 }
 
-fn map_indexed_file_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedFileState> {
-    Ok(IndexedFileState {
-        path: row.get(0)?,
-        provider: row.get(1)?,
-        size: row.get::<_, i64>(2)? as u64,
-        mtime_secs: row.get(3)?,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use tempfile::tempdir;
 
@@ -1020,42 +1018,53 @@ mod tests {
     }
 
     #[test]
-    fn provider_filtering_keeps_other_sources_when_pruning() {
-        let tempdir = tempdir().unwrap();
-        let db_path = tempdir.path().join("index.sqlite");
-        let index = ThreadIndex::open(&db_path).unwrap();
-
-        index
-            .upsert_thread(
-                &parsed_thread("codex", "codex-thread", "/tmp/codex.jsonl"),
-                10,
-                1,
-            )
-            .unwrap();
-        index
-            .upsert_thread(
-                &parsed_thread("claude", "claude:claude-thread", "/tmp/claude.jsonl"),
-                10,
-                1,
-            )
-            .unwrap();
-
-        let removed = index
-            .remove_missing_paths(&HashSet::new(), &["codex"])
-            .unwrap();
-
-        assert_eq!(removed, 1);
-        assert!(index.get_thread(None, "codex-thread").unwrap().is_none());
-        assert!(
+    fn pruning_only_touches_threads_under_scanned_roots() {
+        let index = ThreadIndex::open(Path::new(":memory:")).unwrap();
+        for (id, path) in [
+            ("seen", "/home/a/sessions/seen.jsonl"),
+            ("gone", "/home/a/sessions/gone.jsonl"),
+            ("sibling", "/home/a/sessions-old/sibling.jsonl"),
+            ("other", "/home/b/sessions/other.jsonl"),
+        ] {
             index
-                .get_thread(None, "claude:claude-thread")
-                .unwrap()
-                .is_some()
-        );
+                .upsert_thread(&parsed_thread("codex", id, path), 10, 1)
+                .unwrap();
+        }
+
+        let live = HashSet::from(["/home/a/sessions/seen.jsonl".to_string()]);
+        let roots = [PathBuf::from("/home/a/sessions")];
+        assert_eq!(index.finish_sync(&roots, &live, "1").unwrap(), 1);
+
+        let mut left = index
+            .list_threads(None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|thread| thread.thread_id)
+            .collect::<Vec<_>>();
+        left.sort();
+        assert_eq!(left, ["other", "seen", "sibling"]);
         assert_eq!(
-            index.list_threads(Some("claude"), 10).unwrap()[0].provider,
-            "claude"
+            index.get_metadata("last_sync").unwrap().as_deref(),
+            Some("1")
         );
+    }
+
+    #[test]
+    fn resolve_counts_matches_beyond_the_limit() {
+        let index = ThreadIndex::open(Path::new(":memory:")).unwrap();
+        for id in ["one", "two"] {
+            index
+                .upsert_thread(&parsed_thread("codex", id, &format!("/{id}.jsonl")), 10, 1)
+                .unwrap();
+        }
+        let report = index.resolve_threads(None, "title", 1).unwrap();
+        assert_eq!(report.matches.len(), 1);
+        assert!(!report.resolved, "a truncated list resolved");
+        assert_eq!(report.resolved_thread_id, None);
+
+        let report = index.resolve_threads(None, "title", 5).unwrap();
+        assert_eq!((report.matches.len(), report.resolved), (2, false));
+        assert_eq!(report.resolved_thread_id, None);
     }
 
     #[test]
@@ -1123,6 +1132,7 @@ mod tests {
             originator: None,
             source: None,
             cli_version: None,
+            skipped: None,
         }
     }
 }

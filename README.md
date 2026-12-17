@@ -1,6 +1,6 @@
 # codex-threads
 
-`codex-threads` builds a local searchable index of Codex session archives under `~/.codex` and Claude Code project transcripts under `~/.claude`, then exposes thread, message, event, and raw-session commands that future agent threads can run from any repo.
+`codex-threads` builds a local searchable index of Codex session archives (`.jsonl` and zstd-compressed `.jsonl.zst`) under `~/.codex` and Claude Code project transcripts under `~/.claude`, then exposes thread, message, event, and raw-session commands that future agent threads can run from any repo.
 
 ## Install
 
@@ -105,7 +105,15 @@ Examples:
   "skipped_threads": 0,
   "removed_threads": 0,
   "last_sync": "1712799668",
-  "index_path": "/Users/you/.codex-threads/index.sqlite"
+  "index_path": "/Users/you/.codex-threads/index.sqlite",
+  "warnings": [
+    {
+      "path": "/Users/you/.claude/projects/repo/session.jsonl",
+      "lines": 1,
+      "first_line": 619,
+      "error": "expected `,` or `}` at line 1 column 1541"
+    }
+  ]
 }
 ```
 
@@ -137,9 +145,13 @@ Examples:
 - This CLI is offline-only. It reads local session archives and does not require auth.
 - By default, commands use `--source all`, which includes both Codex and Claude Code when those homes exist. Use `--source codex` or `--source claude` to narrow sync, list, resolve, read, search, context, events, and raw-session commands.
 - The first open of an older index upgrades it in one transaction using the stored threads and messages. This can take extra time and disk space. Keep using the new binary once the index has upgraded.
-- `sync --rebuild` replaces only the selected sources. If scanning or parsing fails, the previous index stays intact.
-- The default homes are `~/.codex` and `~/.claude`. Override them with `--codex-home <PATH>` and `--claude-home <PATH>`.
+- `sync --rebuild` re-reads every archive of the selected sources. Sync commits one thread at a time, so other `codex-threads` processes can read and sync the same index concurrently. If a directory or archive cannot be read, sync stops before removing any thread.
+- Records that cannot be parsed, such as a torn line in a session that is still being written, are skipped. Sync reports them under `warnings` and indexes the rest of the archive.
+- The default homes are `~/.codex` and `~/.claude`, or `CODEX_HOME` and `CLAUDE_HOME` when set. Override them with `--codex-home <PATH>` and `--claude-home <PATH>`. Every home shares the index. Sync only removes threads whose archives were under the homes it scanned, so syncing one home never drops threads from another.
+- When a thread has several archives, such as a live and an archived copy or a plain and a compressed copy, sync indexes one: live before archived, plain before compressed.
 - Claude Code thread IDs are indexed as `claude:<session-id>` to avoid collisions with Codex IDs. Commands that read or resolve threads also accept the bare Claude session UUID when `--source claude` or `--source all` is active.
+- `threads read`, `events read` and `raw session` take a full thread ID or a prefix that matches only one thread. An ambiguous prefix fails with `ambiguous_thread_id`.
+- `threads resolve` sets `resolved` and `resolved_thread_id` only when exactly one thread matches, even if `--limit` hides the other matches.
 - `threads read` returns a cleaned message view based on user and assistant messages.
 - Claude Code cleaned reads skip tool calls, tool results, thinking blocks, slash-command scaffolding, local shell wrapper messages, hook/system records, and message-less probe sessions.
 - `events read` and `raw session` expose the original JSONL records for deeper inspection.
