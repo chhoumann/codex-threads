@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::model::{
@@ -34,6 +35,13 @@ impl ThreadIndex {
         let conn =
             Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        // SQLite's LOWER only folds ASCII, so title matching uses Rust's Unicode folding.
+        conn.create_scalar_function(
+            "unicode_lower",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
+        )?;
         let mut index = Self { conn };
         index.init()?;
         Ok(index)
@@ -394,16 +402,7 @@ impl ThreadIndex {
             });
         }
 
-        if let Some(summary) = self.get_thread(provider_filter, trimmed)? {
-            return Ok(ResolveReport {
-                query: query.to_string(),
-                resolved: true,
-                resolved_thread_id: Some(summary.thread_id.clone()),
-                matches: vec![summary],
-            });
-        }
-
-        let like = format!("%{}%", escape_like_pattern(&trimmed.to_lowercase()));
+        let fragment = trimmed.to_lowercase();
         // Fetch one extra row so a truncated list never looks like a unique match.
         let limit_i64 = clamp_limit(limit.max(2));
         let mut matches = if let Some(provider) = provider_filter {
@@ -412,24 +411,24 @@ impl ThreadIndex {
                 SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
                        message_count, user_message_count, assistant_message_count
                 FROM threads
-                WHERE provider = ?1 AND LOWER(title) LIKE ?2 ESCAPE '\'
+                WHERE provider = ?1 AND instr(unicode_lower(title), ?2) > 0
                 ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
                 LIMIT ?3
                 "#,
             )?;
-            map_thread_rows(&mut stmt, params![provider, like, limit_i64])?
+            map_thread_rows(&mut stmt, params![provider, fragment, limit_i64])?
         } else {
             let mut stmt = self.conn.prepare(
                 r#"
                 SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
                        message_count, user_message_count, assistant_message_count
                 FROM threads
-                WHERE LOWER(title) LIKE ?1 ESCAPE '\'
+                WHERE instr(unicode_lower(title), ?1) > 0
                 ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
                 LIMIT ?2
                 "#,
             )?;
-            map_thread_rows(&mut stmt, params![like, limit_i64])?
+            map_thread_rows(&mut stmt, params![fragment, limit_i64])?
         };
 
         if matches.is_empty() {
@@ -737,25 +736,14 @@ fn clamp_limit(limit: usize) -> i64 {
     limit.min(i64::MAX as usize) as i64
 }
 
-fn escape_like_pattern(input: &str) -> String {
-    let mut escaped = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                escaped.push('\\');
-                escaped.push(ch);
-            }
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
-}
-
+/// Quotes each word so FTS5 reads the query as plain text and splits it with the same
+/// tokenizer as the index. Words without letters or digits would be empty phrases, which
+/// match nothing.
 fn query_terms(query: &str) -> Vec<String> {
     query
-        .split(|ch: char| !ch.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .map(|token| format!("\"{}\"", token.to_lowercase()))
+        .split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
         .collect()
 }
 
@@ -910,21 +898,20 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{ThreadIndex, build_match_query, escape_like_pattern, query_terms};
+    use super::{ThreadIndex, build_match_query, query_terms};
     use crate::model::{NormalizedMessage, ParsedThread};
 
     #[test]
     fn builds_match_query_from_words() {
         assert_eq!(
             build_match_query(&query_terms("build a CLI")),
-            Some("\"build\" AND \"a\" AND \"cli\"".to_string())
+            Some("\"build\" AND \"a\" AND \"CLI\"".to_string())
         );
-        assert_eq!(build_match_query(&query_terms("   ---  ")), None);
-    }
-
-    #[test]
-    fn escapes_sql_like_wildcards() {
-        assert_eq!(escape_like_pattern(r"100%_a\b"), r"100\%\_a\\b");
+        assert_eq!(
+            build_match_query(&query_terms("say \"hi\" -- now")),
+            Some("\"say\" AND \"\"\"hi\"\"\" AND \"now\"".to_string())
+        );
+        assert_eq!(build_match_query(&query_terms("   ---  🚀")), None);
     }
 
     fn search_snippet(text: &str, query: &str) -> String {

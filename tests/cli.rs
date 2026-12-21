@@ -1165,3 +1165,178 @@ fn first_sync_of_a_legacy_index_prunes_deleted_archives() {
     assert_eq!(cli(home, &["sync"], 0)["removed_threads"], 1);
     assert_eq!(cli(home, &["threads", "list"], 0), serde_json::json!([]));
 }
+
+#[cfg(unix)]
+#[test]
+fn closing_the_reader_early_ends_output_without_a_panic() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+
+    let home = tempdir().unwrap();
+    // Far more than a pipe buffer, so the CLI is still writing when the reader leaves.
+    let text = "word ".repeat(200_000);
+    write_rollout(home.path(), ".codex/sessions/m", ROLLOUT_ID, "jsonl", &text);
+    cli(home.path(), &["sync"], 0);
+    for json in [false, true] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_codex-threads"))
+            .env("HOME", home.path())
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_HOME")
+            .args(json.then_some("--json"))
+            .args(["threads", "read", ROLLOUT_ID])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("panicked"),
+            "a closed stdout made the CLI panic (json: {json}): {stderr}"
+        );
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGPIPE),
+            "a closed stdout did not end the CLI like other Unix tools (json: {json}): {output:?}"
+        );
+    }
+}
+
+#[test]
+fn resolve_matches_non_ascii_title_fragments_in_any_case() {
+    let home = tempdir().unwrap();
+    let home = home.path();
+    write_rollout(
+        home,
+        ".codex/sessions/m",
+        ROLLOUT_ID,
+        "jsonl",
+        "Émile Ångström notes",
+    );
+    cli(home, &["sync"], 0);
+    for query in ["Émile Å", "émile å", "ÉMILE ÅNG", "ile Ång"] {
+        let report = cli(home, &["threads", "resolve", query], 0);
+        assert_eq!(
+            report["resolved_thread_id"], ROLLOUT_ID,
+            "resolve missed a non-ASCII title fragment {query:?}: {report}"
+        );
+    }
+}
+
+#[test]
+fn search_matches_decomposed_unicode_like_the_index_tokenizes_it() {
+    let home = tempdir().unwrap();
+    let home = home.path();
+    // Vietnamese typed with combining tone marks (NFD), as some keyboards and macOS produce.
+    let decomposed = "Tie\u{302}\u{301}ng Vie\u{323}\u{302}t";
+    write_rollout(home, ".codex/sessions/m", ROLLOUT_ID, "jsonl", decomposed);
+    cli(home, &["sync"], 0);
+    for query in [decomposed, "tieng viet", "TIE\u{302}\u{301}NG"] {
+        let report = cli(home, &["messages", "search", query], 0);
+        assert_eq!(
+            report["hits"][0]["message"]["text"], decomposed,
+            "search split {query:?} differently from the index: {report}"
+        );
+    }
+}
+
+#[test]
+fn search_treats_fts_syntax_in_queries_as_plain_text() {
+    let home = indexed_home();
+    let home = home.path();
+    for query in [
+        "cobalt*",
+        "^cobalt",
+        "\"cobalt\"",
+        "(cobalt)",
+        "\"cobalt",
+        "cobalt\"",
+        "cobalt -",
+        "cobalt ---",
+    ] {
+        assert_eq!(hits(home, query), 1, "query {query:?} was not plain text");
+    }
+    // Operators are words that must appear, and a raw `AND` at the end is an FTS5 syntax error.
+    for query in [
+        "cobalt OR indigo",
+        "NEAR(cobalt indigo)",
+        "title:cobalt",
+        "cobalt AND",
+    ] {
+        assert_eq!(hits(home, query), 0, "query {query:?} ran as FTS syntax");
+    }
+    assert_eq!(hits(home, "🚀 --- ✨"), 0);
+}
+
+#[test]
+fn corrupt_claude_sessions_index_is_a_warning_not_a_failed_sync() {
+    let home = indexed_home();
+    let home = home.path();
+    let index = home.join(".claude/projects/project/sessions-index.json");
+    fs::write(
+        &index,
+        "{\"entries\":[{\"sessionId\":\"example\",\"summary\":\"t",
+    )
+    .unwrap();
+    let report = cli(home, &["sync", "--rebuild"], 0);
+    assert_eq!(report["indexed_threads"], 2, "{report}");
+    let warning = &report["warnings"][0];
+    assert_eq!(warning["path"], index.to_str().unwrap(), "{report}");
+    assert_eq!(hits(home, "indigo"), 1);
+    let read = cli(home, &["threads", "read", "claude:example"], 0);
+    assert_eq!(read["messages"][0]["text"], "indigo");
+}
+
+#[test]
+fn unusual_claude_session_file_names_round_trip() {
+    let home = tempdir().unwrap();
+    let home = home.path();
+    let name = "ünï cødé 'quote' № 🚀";
+    let dir = home.join(".claude/projects/project");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(format!("{name}.jsonl")),
+        r#"{"type":"user","message":{"role":"user","content":"saffron"}}"#,
+    )
+    .unwrap();
+    cli(home, &["sync"], 0);
+    let id = format!("claude:{name}");
+    for query in [name, id.as_str()] {
+        let read = cli(home, &["threads", "read", query], 0);
+        assert_eq!(read["thread"]["thread_id"], id.as_str());
+        let raw = cli(home, &["raw", "session", query], 0);
+        assert_eq!(raw["count"], 1);
+    }
+    let context = cli(home, &["messages", "context", &format!("{name}:m1")], 0);
+    assert_eq!(context["anchor"]["text"], "saffron");
+}
+
+#[test]
+fn extreme_limits_and_context_windows_are_clamped() {
+    let home = indexed_home();
+    let home = home.path();
+    let max = u64::MAX.to_string();
+    let list = cli(home, &["threads", "list", "--limit", &max], 0);
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let search = cli(home, &["messages", "search", "cobalt", "--limit", &max], 0);
+    assert_eq!(search["count"], 1);
+    let context = cli(
+        home,
+        &[
+            "messages",
+            "context",
+            "codexid:m1",
+            "--before",
+            &max,
+            "--after",
+            &max,
+        ],
+        0,
+    );
+    assert_eq!(context["anchor"]["text"], "cobalt");
+    let events = cli(home, &["events", "read", "codexid", "--limit", &max], 0);
+    assert_eq!(events["count"], 2);
+    let error = cli(home, &["threads", "list", "--limit", "-1"], 2);
+    assert_eq!(error["error"]["code"], "invalid_arguments");
+}

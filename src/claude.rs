@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
@@ -8,7 +9,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use crate::jsonl::{Text, archive_stem, read_lines};
-use crate::model::{NormalizedMessage, ParsedThread};
+use crate::model::{NormalizedMessage, ParsedThread, SkippedLines};
 use crate::session::{
     ContentItem, SourceFile, collapse_blank_lines, one_file_per_thread, preview_text, scan_root,
     truncate, walk_files,
@@ -21,20 +22,36 @@ pub struct ClaudeSessionIndexEntry {
     pub cwd: Option<String>,
 }
 
+/// Claude Code rewrites each project's index in place, so a sync can read a torn copy.
+/// Unparsable indexes are skipped and reported; their sessions keep their own titles.
 pub fn read_claude_session_index(
     claude_home: &Path,
-) -> Result<HashMap<String, ClaudeSessionIndexEntry>> {
+) -> Result<(HashMap<String, ClaudeSessionIndexEntry>, Vec<SkippedLines>)> {
     let mut entries = HashMap::new();
+    let mut skipped = Vec::new();
     let projects = claude_root(claude_home);
     let is_index = |path: &Path, _| {
         path.file_name()
             .is_some_and(|name| name == "sessions-index.json")
     };
     walk_files(&projects, Some(2), is_index, |path| {
-        let value: Value = serde_json::from_reader(
-            File::open(path).with_context(|| format!("failed to open {}", path.display()))?,
-        )
-        .with_context(|| format!("failed to parse {}", path.display()))?;
+        let file =
+            File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        let value: Value = match serde_json::from_reader(BufReader::new(file)) {
+            Ok(value) => value,
+            Err(error) if error.is_io() => {
+                return Err(error).with_context(|| format!("failed to read {}", path.display()));
+            }
+            Err(error) => {
+                skipped.push(SkippedLines {
+                    path: path.display().to_string(),
+                    lines: 1,
+                    first_line: error.line(),
+                    error: error.to_string(),
+                });
+                return Ok(());
+            }
+        };
         let Some(index_entries) = value.get("entries").and_then(Value::as_array) else {
             return Ok(());
         };
@@ -65,7 +82,7 @@ pub fn read_claude_session_index(
         }
         Ok(())
     })?;
-    Ok(entries)
+    Ok((entries, skipped))
 }
 
 pub fn claude_root(claude_home: &Path) -> PathBuf {
