@@ -228,7 +228,9 @@ fn sync(paths: &AppPaths, rebuild: bool) -> Result<SyncReport> {
         roots.extend(codex_roots(&paths.codex_home).map(|(root, _)| root));
     }
     if paths.source.providers().contains(&"claude") {
-        titles.claude = read_claude_session_index(&paths.claude_home)?;
+        let (claude_titles, skipped) = read_claude_session_index(&paths.claude_home)?;
+        titles.claude = claude_titles;
+        warnings.extend(skipped);
         source_files.extend(scan_claude_source_files(&paths.claude_home)?);
         roots.push(claude_root(&paths.claude_home));
     }
@@ -329,16 +331,7 @@ fn resolve_thread_report(
     query: &str,
     limit: usize,
 ) -> Result<ResolveReport> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Ok(ResolveReport {
-            query: query.to_string(),
-            resolved: false,
-            resolved_thread_id: None,
-            matches: Vec::new(),
-        });
-    }
-    for candidate in thread_id_candidates(source, trimmed) {
+    for candidate in thread_id_candidates(source, query.trim()) {
         if let Some(summary) = index.get_thread(source.provider_filter(), &candidate)? {
             return Ok(ResolveReport {
                 query: query.to_string(),
@@ -383,7 +376,7 @@ fn read_thread_report(paths: &AppPaths, thread_id: &str) -> Result<ThreadReadRep
             let mut titles = Titles::default();
             match file.provider {
                 "codex" => titles.codex = read_session_index(&paths.codex_home)?.0,
-                _ => titles.claude = read_claude_session_index(&paths.claude_home)?,
+                _ => titles.claude = read_claude_session_index(&paths.claude_home)?.0,
             }
             let parsed = parse_source_file(&file, &titles)?;
             Ok(ThreadReadReport {
