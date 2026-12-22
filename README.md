@@ -1,158 +1,167 @@
-# codex-threads
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.png">
+    <img alt="codex-threads. Search and read your local Codex and Claude Code threads. The command codex-threads messages search 'idempotency key' finds the matching message in a thread called Fix duplicate charges." src="docs/assets/hero-light.png" width="100%">
+  </picture>
+</p>
 
-`codex-threads` builds a local searchable index of Codex session archives (`.jsonl` and zstd-compressed `.jsonl.zst`) under `~/.codex` and Claude Code project transcripts under `~/.claude`, then exposes thread, message, event, and raw-session commands that future agent threads can run from any repo.
+`codex-threads` indexes the Codex and Claude Code sessions on your machine into one SQLite file, so you and your agents can search all of them from any directory.
 
-## Install
-
-### Homebrew (macOS and Linux)
+## Quickstart
 
 ```bash
 brew install --cask chhoumann/tap/codex-threads
+codex-threads sync
+codex-threads messages search "idempotency key"
 ```
 
-> Tagged `v*` releases automatically update `Casks/codex-threads.rb` in `chhoumann/homebrew-tap` when `HOMEBREW_TAP_GITHUB_TOKEN` is configured.
+Works on macOS and Linux, offline, with no account or API key. You can also [install it without Homebrew](#install-without-homebrew).
 
-### GitHub Releases
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/specimen-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/specimen-light.png">
+    <img alt="Terminal session. codex-threads messages search 'idempotency key' returns message m4 of a Codex thread and message m2 of a Claude Code thread. codex-threads threads read 019c41d7, piped to tail, prints the question in m3 and the full answer in m4." src="docs/assets/specimen-light.png" width="100%">
+  </picture>
+</p>
 
-Download the tarball for your platform from the [Releases](https://github.com/chhoumann/codex-threads/releases) page, verify it against `checksums.txt`, and place the binary on your `PATH`:
+## Why it exists
 
-| Platform | Archive |
+Codex and Claude Code save every session to disk as JSONL. After a few months that is hundreds of files, and the fix you half remember is in one of them.
+
+You could grep the files, but the matches come back as raw JSON records mixed with tool output. `codex-threads` indexes only what you and the assistant wrote, finds the message, and gives you the thread it came from.
+
+On 1,000 synthetic sessions (40,000 messages, 93 MB of JSONL), `messages search` took a median of 38 ms over 100 runs, on a 12-core Linux machine that was busy with other work.
+
+## How it works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.png">
+    <img alt="Diagram. codex-threads sync reads the Codex and Claude Code session files into index.sqlite, which uses SQLite and FTS5. messages search, threads resolve and threads read all read from the index. events read and raw session read the original session files instead." src="docs/assets/architecture-light.png" width="100%">
+  </picture>
+</p>
+
+Search covers what the last `sync` indexed. Run `sync` again to pick up new sessions; it skips files that have not changed.
+
+## Commands
+
+| Command | What it does |
 | --- | --- |
-| macOS (Apple Silicon) | `codex-threads-aarch64-apple-darwin.tar.gz` |
-| macOS (Intel) | `codex-threads-x86_64-apple-darwin.tar.gz` |
-| Linux (`x86_64`) | `codex-threads-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (`aarch64`) | `codex-threads-aarch64-unknown-linux-gnu.tar.gz` |
+| `sync` | Index new and changed sessions |
+| `messages search <query>` | Search thread titles and messages |
+| `messages context <message-id>` | Show the messages around a search hit |
+| `threads list` | List threads, most recently updated first |
+| `threads resolve <query>` | Find a thread by ID, part of its title, or topic |
+| `threads read <thread-id>` | Print the conversation without tool calls |
+| `events read <thread-id>` | Print the latest original JSONL records |
+| `raw session <thread-id>` | Print every original JSONL record |
+| `doctor` | Show the source folders, index path and counts |
 
-```bash
-# Example for macOS Apple Silicon (replace target for Intel or Linux):
-curl -fsSLO https://github.com/chhoumann/codex-threads/releases/latest/download/codex-threads-aarch64-apple-darwin.tar.gz
-curl -fsSLO https://github.com/chhoumann/codex-threads/releases/latest/download/checksums.txt
-grep codex-threads-aarch64-apple-darwin.tar.gz checksums.txt | shasum -a 256 -c -
-tar -xzf codex-threads-aarch64-apple-darwin.tar.gz -C ~/.local/bin
+A thread ID can be shortened to any prefix that matches one thread, such as `019c41d7`. A message ID is the full thread ID plus the message number, as printed by `messages search`.
+
+Flags for every command:
+
+- `--json` prints JSON instead of text.
+- `--source <all|codex|claude>` limits the command to one source. The default is `all`.
+- `--codex-home <path>` replaces `$CODEX_HOME` or `~/.codex`.
+- `--claude-home <path>` replaces `$CLAUDE_HOME` or `~/.claude`.
+
+Flags for some commands:
+
+- `--limit <n>` caps the results. The default is 20 for `threads list` and `messages search`, 10 for `threads resolve`, 50 for `events read`, and no limit for `raw session`.
+- `--before <n>` sets how many messages `messages context` shows before the hit. The default is 3.
+- `--after <n>` does the same for messages after the hit.
+- `--rebuild` makes `sync` read every session again.
+
+## Use it from an agent
+
+Add this to your `AGENTS.md` or `CLAUDE.md`:
+
+```markdown
+To find earlier Codex or Claude Code work, run `codex-threads sync`, then
+`codex-threads --json messages search "<words>"`. Read a thread with
+`codex-threads --json threads read <thread-id>`.
 ```
 
-On macOS, clear the quarantine attribute if downloaded via a browser:
+With `--json`, stdout carries only JSON, so it pipes into `jq`:
 
-```bash
-xattr -dr com.apple.quarantine ~/.local/bin/codex-threads
+```console
+$ codex-threads --json threads resolve "duplicate charges" |
+    jq -r .resolved_thread_id
+019c41d7-6a02-7b13-9c55-2f80e1b7a946
 ```
 
-### Cargo (from source)
+`resolved_thread_id` is set only when exactly one thread matches, even if `--limit` hides the others.
+
+Errors are JSON too, as `{"error": {"code": "...", "message": "..."}, "ok": false}`. Failed commands exit with status 1 and invalid arguments with status 2.
+
+## Reference
+
+<details>
+<summary>What gets indexed</summary>
+
+- Codex archives under `~/.codex/sessions` and `~/.codex/archived_sessions`, as `.jsonl` or zstd-compressed `.jsonl.zst`.
+- Claude Code transcripts under `~/.claude/projects`.
+- User and assistant messages only. For Claude Code that leaves out tool calls, tool results, thinking blocks, slash-command scaffolding, local shell wrapper messages, hook and system records, and sessions with no messages. `events read` and `raw session` still show the original records.
+- One archive per thread. When a thread has several copies, live wins over archived and plain wins over compressed.
+
+</details>
+
+<details>
+<summary>How search and IDs match</summary>
+
+- `messages search` treats the query as plain words, and every word must match. Hits from the most recently updated threads come first. A word with punctuation, such as `snake_case`, matches its parts in order.
+- `threads resolve` tries a full thread ID first, then part of a title without regard to case (including non-ASCII letters), then the same word search as `messages search`.
+- Claude Code thread IDs are stored as `claude:<session-id>`. Commands also accept the bare session UUID unless you pass `--source codex`.
+- `threads read`, `events read` and `raw session` accept an ID prefix. A prefix that matches several threads fails with `ambiguous_thread_id`.
+
+</details>
+
+<details>
+<summary>How sync behaves</summary>
+
+- The index lives at `~/.codex-threads/index.sqlite`, and every home shares it. Sync only removes threads whose archives were under the homes it scanned, so syncing one home never drops threads from another.
+- Sync commits one thread at a time, so other `codex-threads` processes can read and sync the same index while it runs.
+- Records that cannot be parsed, such as a torn line in a session that is still being written, are skipped and reported under `warnings`. A Claude Code `sessions-index.json` that cannot be parsed is skipped the same way, and its sessions keep the titles stored in their transcripts.
+- Files whose size and modification time have not changed are skipped.
+- If a directory or archive cannot be read, sync stops before removing any thread.
+- The first open of an older index upgrades it in one transaction, which can take extra time and disk space. Keep using the new binary after that.
+
+</details>
+
+## Install without Homebrew
+
+With Cargo, from source:
 
 ```bash
 cargo install --git https://github.com/chhoumann/codex-threads
 ```
 
-Or from a local checkout (installs into `~/.local/bin`):
+Or download a [release](https://github.com/chhoumann/codex-threads/releases/latest). Set `target` to `aarch64-apple-darwin`, `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`:
 
 ```bash
-make install-local
+target=aarch64-apple-darwin
+file=codex-threads-$target.tar.gz
+url=https://github.com/chhoumann/codex-threads/releases/latest/download
+
+curl -fsSLO "$url/$file"
+curl -fsSLO "$url/checksums.txt"
+grep "$file" checksums.txt | shasum -a 256 -c -
+tar -xzf "$file" -C ~/.local/bin
 ```
 
-## First run
+If you downloaded the archive in a browser on macOS, clear the quarantine attribute:
 
 ```bash
-codex-threads --json doctor
-codex-threads --json sync
-codex-threads --json --source claude sync
+xattr -dr com.apple.quarantine ~/.local/bin/codex-threads
 ```
 
-## Command surface
+## Development
 
 ```bash
-codex-threads --json doctor
-codex-threads --json sync
-codex-threads --json sync --rebuild
-codex-threads --json --source codex sync
-codex-threads --json --source claude sync
-codex-threads --json threads list --limit 20
-codex-threads --json --source claude threads list --limit 20
-codex-threads --json threads resolve "tweet idea"
-codex-threads --json threads read <thread-id>
-codex-threads --json messages search "build a CLI" --limit 20
-codex-threads --json messages context <message-id> --before 3 --after 3
-codex-threads --json events read <thread-id> --limit 50
-codex-threads --json raw session <thread-id>
+cargo test
+make install-local   # builds and installs into ~/.local/bin
 ```
-
-## JSON policy
-
-Under `--json`, the CLI writes JSON to stdout only. Command failures exit with status 1. Invalid arguments exit with status 2. Explicit `--help` and `--version` requests print text and exit with status 0.
-
-- Success output is command-specific and stable for each command family.
-- Error output uses:
-
-```json
-{
-  "ok": false,
-  "error": {
-    "code": "index_missing",
-    "message": "index not found at /Users/you/.codex-threads/index.sqlite; run `codex-threads sync` first"
-  }
-}
-```
-
-Examples:
-
-```json
-{
-  "ok": true,
-  "rebuild": false,
-  "scanned_files": 42,
-  "indexed_threads": 42,
-  "indexed_messages": 318,
-  "updated_threads": 42,
-  "skipped_threads": 0,
-  "removed_threads": 0,
-  "last_sync": "1712799668",
-  "index_path": "/Users/you/.codex-threads/index.sqlite",
-  "warnings": [
-    {
-      "path": "/Users/you/.claude/projects/repo/session.jsonl",
-      "lines": 1,
-      "first_line": 619,
-      "error": "expected `,` or `}` at line 1 column 1541"
-    }
-  ]
-}
-```
-
-```json
-{
-  "query": "build a CLI",
-  "count": 2,
-  "hits": [
-    {
-      "message": {
-        "message_id": "thread-id:m4",
-        "thread_id": "thread-id",
-        "ordinal": 4,
-        "role": "user",
-        "timestamp": "2026-04-11T00:00:00Z",
-        "text": "Build a CLI...",
-        "preview": "Build a CLI..."
-      },
-      "thread_title": "Create CLI",
-      "thread_updated_at": "2026-04-11T00:00:00Z",
-      "snippet": "Build a CLI..."
-    }
-  ]
-}
-```
-
-## Notes
-
-- This CLI is offline-only. It reads local session archives and does not require auth.
-- By default, commands use `--source all`, which includes both Codex and Claude Code when those homes exist. Use `--source codex` or `--source claude` to narrow sync, list, resolve, read, search, context, events, and raw-session commands.
-- The first open of an older index upgrades it in one transaction using the stored threads and messages. This can take extra time and disk space. Keep using the new binary once the index has upgraded.
-- `sync --rebuild` re-reads every archive of the selected sources. Sync commits one thread at a time, so other `codex-threads` processes can read and sync the same index concurrently. If a directory or archive cannot be read, sync stops before removing any thread.
-- Records that cannot be parsed, such as a torn line in a session that is still being written, are skipped. Sync reports them under `warnings` and indexes the rest of the archive. A Claude Code `sessions-index.json` that cannot be parsed is skipped the same way, and its sessions keep the titles stored in their transcripts.
-- The default homes are `~/.codex` and `~/.claude`, or `CODEX_HOME` and `CLAUDE_HOME` when set. Override them with `--codex-home <PATH>` and `--claude-home <PATH>`. Every home shares the index. Sync only removes threads whose archives were under the homes it scanned, so syncing one home never drops threads from another.
-- When a thread has several archives, such as a live and an archived copy or a plain and a compressed copy, sync indexes one: live before archived, plain before compressed.
-- Claude Code thread IDs are indexed as `claude:<session-id>` to avoid collisions with Codex IDs. Commands that read or resolve threads also accept the bare Claude session UUID when `--source claude` or `--source all` is active.
-- `threads read`, `events read` and `raw session` take a full thread ID or a prefix that matches only one thread. An ambiguous prefix fails with `ambiguous_thread_id`.
-- `messages search` and the topic fallback of `threads resolve` treat the query as plain words. Every word must match, and a word with punctuation, such as `snake_case`, matches its parts in order. `threads resolve` matches title fragments case-insensitively, including non-ASCII letters.
-- `threads resolve` sets `resolved` and `resolved_thread_id` only when exactly one thread matches, even if `--limit` hides the other matches.
-- `threads read` returns a cleaned message view based on user and assistant messages.
-- Claude Code cleaned reads skip tool calls, tool results, thinking blocks, slash-command scaffolding, local shell wrapper messages, hook/system records, and message-less probe sessions.
-- `events read` and `raw session` expose the original JSONL records for deeper inspection.

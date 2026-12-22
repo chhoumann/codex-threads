@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="codex-threads">
+  <style>path{fill:#0f766e}@media (prefers-color-scheme:dark){path{fill:#2dd4bf}}</style>
+  <path d="M0 0H20L32 12H64V20H42.343L34.828 27.514L40.485 33.172L45.657 28H64V44H45.657L21.657 20H0Z"/>
+  <path d="M0 28H18.343L42.343 52H64V64H0V52H21.657L29.172 44.486L23.515 38.828L18.343 44H0Z"/>
+</svg>
