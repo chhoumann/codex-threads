@@ -12,7 +12,7 @@ use crate::jsonl::{Text, archive_stem, read_lines};
 use crate::model::{NormalizedMessage, ParsedThread, SkippedLines};
 use crate::session::{
     ContentItem, SourceFile, collapse_blank_lines, one_file_per_thread, preview_text, scan_root,
-    truncate, walk_files,
+    walk_files,
 };
 
 #[derive(Debug, Clone)]
@@ -321,7 +321,7 @@ fn infer_title(text: Option<&str>) -> Option<String> {
         if line.is_empty() || line == "[Image]" {
             continue;
         }
-        return Some(truncate(line, 80));
+        return Some(line.to_owned());
     }
     None
 }
