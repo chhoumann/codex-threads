@@ -142,12 +142,8 @@ pub enum RawSubcommand {
 
 #[derive(Debug, Args)]
 pub struct ListArgs {
-    #[arg(
-        long,
-        default_value_t = 20,
-        help = "Maximum number of threads to return"
-    )]
-    pub limit: usize,
+    #[arg(long, help = "Maximum number of threads to return (default: all)")]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -155,12 +151,8 @@ pub struct ResolveArgs {
     #[arg(help = "Thread ID, title fragment, or search keywords")]
     pub query: String,
 
-    #[arg(
-        long,
-        default_value_t = 10,
-        help = "Maximum number of candidate matches"
-    )]
-    pub limit: usize,
+    #[arg(long, help = "Maximum number of candidate matches (default: all)")]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -174,12 +166,8 @@ pub struct SearchArgs {
     #[arg(help = "Search query terms")]
     pub query: String,
 
-    #[arg(
-        long,
-        default_value_t = 20,
-        help = "Maximum number of messages to return"
-    )]
-    pub limit: usize,
+    #[arg(long, help = "Maximum number of messages to return (default: all)")]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -187,19 +175,11 @@ pub struct ContextArgs {
     #[arg(help = "Anchor message ID (for example <thread-id>:m4)")]
     pub message_id: String,
 
-    #[arg(
-        long,
-        default_value_t = 3,
-        help = "Messages to include before the anchor"
-    )]
-    pub before: usize,
+    #[arg(long, help = "Messages to include before the anchor (default: all)")]
+    pub before: Option<usize>,
 
-    #[arg(
-        long,
-        default_value_t = 3,
-        help = "Messages to include after the anchor"
-    )]
-    pub after: usize,
+    #[arg(long, help = "Messages to include after the anchor (default: all)")]
+    pub after: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -207,12 +187,8 @@ pub struct ReadEventsArgs {
     #[arg(help = "Thread ID (or bare Claude session UUID)")]
     pub thread_id: String,
 
-    #[arg(
-        long,
-        default_value_t = 50,
-        help = "Maximum number of events to return"
-    )]
-    pub limit: usize,
+    #[arg(long, help = "Return only the most recent N events (default: all)")]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Args)]

@@ -22,9 +22,17 @@ pub struct IndexedFileState {
     pub mtime_secs: i64,
 }
 
-/// Lets a sync or read wait out another process's write. Each write transaction covers
-/// one thread or the final prune, which stays well below this on real archives.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+fn open_connection(path: &Path) -> Result<Connection> {
+    let mut conn =
+        Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    // Replace rusqlite's default timeout. Back off between retries while leaving
+    // Ctrl-C to the CLI's normal process signal handling.
+    conn.busy_handler(Some(|attempt: i32| {
+        std::thread::sleep(Duration::from_millis(1 << attempt.min(6)));
+        true
+    }))?;
+    Ok(conn)
+}
 
 impl ThreadIndex {
     pub fn open(path: &Path) -> Result<Self> {
@@ -32,9 +40,7 @@ impl ThreadIndex {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
-        let conn =
-            Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let conn = open_connection(path)?;
         // SQLite's LOWER only folds ASCII, so title matching uses Rust's Unicode folding.
         conn.create_scalar_function(
             "unicode_lower",
@@ -176,9 +182,7 @@ impl ThreadIndex {
         if !path.try_exists()? {
             return Ok(HashMap::new());
         }
-        let conn =
-            Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let conn = open_connection(path)?;
         if !conn.table_exists(None, "threads")? {
             return Ok(HashMap::new());
         }
@@ -582,18 +586,11 @@ impl ThreadIndex {
         };
 
         let limit_i64 = clamp_limit(limit);
-        // Only highlight the returned rows. Each term gets its own FTS offsets so
-        // different spellings of a folded word count as the same term.
-        let mut highlight = self.conn.prepare(
-            "SELECT highlight(messages_fts, 1, ?1, ?1)
-             FROM messages_fts WHERE rowid = ?2 AND messages_fts MATCH ?3",
-        )?;
-        let map_hit = |row: &rusqlite::Row<'_>| map_search_hit(row, &mut highlight, &terms);
         let hits = if let Some(provider) = provider_filter {
             let mut stmt = self.conn.prepare(
                 r#"
                 SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
-                       t.title, t.updated_at, m.id
+                       t.title, t.updated_at
                 FROM messages_fts f
                 JOIN messages m ON m.id = f.rowid
                 JOIN threads t ON t.thread_id = m.thread_id
@@ -602,13 +599,13 @@ impl ThreadIndex {
                 LIMIT ?3
                 "#,
             )?;
-            let rows = stmt.query_map(params![provider, query_expr, limit_i64], map_hit)?;
+            let rows = stmt.query_map(params![provider, query_expr, limit_i64], map_search_hit)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             let mut stmt = self.conn.prepare(
                 r#"
                 SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
-                       t.title, t.updated_at, m.id
+                       t.title, t.updated_at
                 FROM messages_fts f
                 JOIN messages m ON m.id = f.rowid
                 JOIN threads t ON t.thread_id = m.thread_id
@@ -617,7 +614,7 @@ impl ThreadIndex {
                 LIMIT ?2
                 "#,
             )?;
-            let rows = stmt.query_map(params![query_expr, limit_i64], map_hit)?;
+            let rows = stmt.query_map(params![query_expr, limit_i64], map_search_hit)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
@@ -751,87 +748,6 @@ fn build_match_query(terms: &[String]) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" AND "))
 }
 
-fn build_search_snippet(
-    highlight: &mut rusqlite::Statement<'_>,
-    rowid: i64,
-    terms: &[String],
-    text: &str,
-    preview: &str,
-) -> rusqlite::Result<String> {
-    use std::cmp::Reverse;
-
-    // Keep the existing 160-character display budget, including for very long tokens.
-    const WIDTH: usize = 160;
-    let mut marker = "<hit>".to_string();
-    while text.contains(&marker) {
-        marker.push('>');
-    }
-    let mut matches = Vec::new();
-    let mut frequency = vec![0usize; terms.len()];
-    for (term, expression) in terms.iter().enumerate() {
-        let marked: String =
-            highlight.query_row(params![marker, rowid, expression], |row| row.get(0))?;
-        let mut offset = 0;
-        for (i, part) in marked.split(&marker).enumerate() {
-            let end = offset + part.chars().count();
-            if i % 2 == 1 {
-                matches.push((offset, end, term));
-                frequency[term] += 1;
-            }
-            offset = end;
-        }
-    }
-
-    // For each right edge, the latest occurrence of each term gives the
-    // tightest window covering those terms. Prefer rarer hits when isolated.
-    matches.sort_unstable();
-    matches.dedup_by_key(|m| m.0);
-    let mut latest = HashMap::new();
-    let mut best = None;
-    for (start, end, term) in matches {
-        latest.retain(|_, pos| end - *pos <= WIDTH);
-        latest.insert(term, start);
-        let left = *latest.values().min().unwrap();
-        let score = if latest.len() == 1 {
-            (1, Reverse(frequency[term]), end - start)
-        } else {
-            (latest.len(), Reverse(end - left), 0)
-        };
-        if best.is_none_or(|(prev, _, _)| score > prev) {
-            best = Some((score, left, end));
-        }
-    }
-    let Some((_, left, right)) = best else {
-        return Ok(preview.to_owned());
-    };
-
-    let start = left.saturating_sub(WIDTH.saturating_sub(right - left) / 2);
-    let mut chars = text.chars().skip(start);
-    let window: String = chars.by_ref().take(WIDTH).collect();
-    let clipped_end = chars.next().is_some();
-    let mut visible = window.as_str();
-    if clipped_end
-        && let Some((head, _)) = visible.rsplit_once(char::is_whitespace)
-        && head.chars().count() >= right - start
-    {
-        visible = head;
-    }
-    if start > 0
-        && let Some((head, tail)) = visible.split_once(char::is_whitespace)
-        && head.chars().count() < left - start
-    {
-        visible = tail;
-    }
-    let mut snippet = visible.split_whitespace().collect::<Vec<_>>().join(" ");
-    if start > 0 {
-        snippet.insert(0, '…');
-    }
-    if clipped_end {
-        snippet.push('…');
-    }
-    Ok(snippet)
-}
-
 fn map_thread_rows<P>(stmt: &mut rusqlite::Statement<'_>, params: P) -> Result<Vec<ThreadSummary>>
 where
     P: rusqlite::Params,
@@ -856,27 +772,13 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
     })
 }
 
-fn map_search_hit(
-    row: &rusqlite::Row<'_>,
-    highlight: &mut rusqlite::Statement<'_>,
-    terms: &[String],
-) -> rusqlite::Result<MessageSearchHit> {
-    let text: String = row.get(5)?;
-    let preview: String = row.get(6)?;
-    let snippet = build_search_snippet(highlight, row.get(9)?, terms, &text, &preview)?;
+fn map_search_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSearchHit> {
+    let message = map_normalized_message(row)?;
     Ok(MessageSearchHit {
-        message: NormalizedMessage {
-            message_id: row.get(0)?,
-            thread_id: row.get(1)?,
-            ordinal: row.get::<_, i64>(2)? as usize,
-            role: row.get(3)?,
-            timestamp: row.get(4)?,
-            text,
-            preview,
-        },
+        snippet: message.text.clone(),
+        message,
         thread_title: row.get(7)?,
         thread_updated_at: row.get(8)?,
-        snippet,
     })
 }
 
@@ -925,50 +827,14 @@ mod tests {
     }
 
     #[test]
-    fn search_snippet_prefers_the_tightest_group_of_distinct_terms() {
-        let padding = "filler ".repeat(100);
-        let text = format!(
-            "common common {padding}common separate words narwhal {padding}common\n\tnarwhal {padding}"
-        );
-        let snippet = search_snippet(&text, "common narwhal");
-        assert!(
-            snippet.contains("common narwhal"),
-            "missed tightest match: {snippet}"
-        );
-    }
-
-    #[test]
-    fn search_snippet_prefers_a_rare_term_when_matches_are_far_apart() {
-        let text = format!("the the the {}narwhal", "filler ".repeat(100));
-        let snippet = search_snippet(&text, "the narwhal");
-        assert!(
-            snippet.contains("narwhal"),
-            "missed isolated term: {snippet}"
-        );
-    }
-
-    #[test]
-    fn search_snippet_uses_fts_diacritic_folding() {
+    fn search_snippet_preserves_full_text_and_whitespace() {
         let padding = "界".repeat(300);
-        let snippet = search_snippet(&format!("{padding} résumé {padding}"), "resume");
-        assert!(snippet.contains("résumé"), "missed folded match: {snippet}");
-        assert!(snippet.chars().count() < 200, "snippet too long: {snippet}");
+        let text = format!("{padding} résumé\n\tnarwhal {padding}");
+        assert_eq!(search_snippet(&text, "resume narwhal"), text);
     }
 
     #[test]
-    fn search_snippet_centers_around_match_in_huge_message() {
-        let prefix = "alpha ".repeat(500);
-        let suffix = "omega ".repeat(500);
-        let huge = format!("{prefix}homebrew cask publish target {suffix}");
-        let snippet = search_snippet(&huge, "homebrew");
-        assert!(snippet.contains("homebrew cask"), "snippet was: {snippet}");
-        assert!(snippet.starts_with('…'), "snippet was: {snippet}");
-        assert!(snippet.ends_with('…'), "snippet was: {snippet}");
-        assert!(snippet.chars().count() < 200, "snippet too long: {snippet}");
-    }
-
-    #[test]
-    fn search_snippet_falls_back_when_match_is_only_in_title() {
+    fn search_snippet_returns_body_when_match_is_only_in_title() {
         let snippet = search_snippet("unrelated body text", "title");
         assert_eq!(snippet, "unrelated body text");
     }

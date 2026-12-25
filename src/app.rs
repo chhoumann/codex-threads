@@ -66,12 +66,20 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
         Command::Threads(command) => match &command.command {
             ThreadsSubcommand::List(args) => {
                 let index = open_index(&paths)?;
-                let threads = index.list_threads(paths.source.provider_filter(), args.limit)?;
+                let threads = index.list_threads(
+                    paths.source.provider_filter(),
+                    args.limit.unwrap_or(usize::MAX),
+                )?;
                 print_output(&cli, &threads, Some(render_threads_list(&threads)))
             }
             ThreadsSubcommand::Resolve(args) => {
                 let index = open_index(&paths)?;
-                let report = resolve_thread_report(&index, paths.source, &args.query, args.limit)?;
+                let report = resolve_thread_report(
+                    &index,
+                    paths.source,
+                    &args.query,
+                    args.limit.unwrap_or(usize::MAX),
+                )?;
                 print_output(&cli, &report, Some(render_resolve(&report)))
             }
             ThreadsSubcommand::Read(args) => {
@@ -85,7 +93,7 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
                 let report = index.search_messages(
                     paths.source.provider_filter(),
                     &args.query,
-                    args.limit,
+                    args.limit.unwrap_or(usize::MAX),
                 )?;
                 print_output(&cli, &report, Some(render_search(&report)))
             }
@@ -95,8 +103,8 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
                     &index,
                     paths.source,
                     &args.message_id,
-                    args.before,
-                    args.after,
+                    args.before.unwrap_or(usize::MAX),
+                    args.after.unwrap_or(usize::MAX),
                 )?
                 .ok_or_else(|| {
                     CliError::new(
@@ -390,9 +398,9 @@ fn read_thread_report(paths: &AppPaths, thread_id: &str) -> Result<ThreadReadRep
 fn read_events_report(
     paths: &AppPaths,
     thread_id: &str,
-    limit: usize,
+    limit: Option<usize>,
 ) -> Result<EventsReport, CliError> {
-    let report = raw_session_report(paths, thread_id, Some(limit))?;
+    let report = raw_session_report(paths, thread_id, limit)?;
     Ok(EventsReport {
         thread_id: report.thread_id,
         path: report.path,

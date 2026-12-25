@@ -71,10 +71,11 @@ Flags for every command:
 
 Flags for some commands:
 
-- `--limit <n>` caps the results. The default is 20 for `threads list` and `messages search`, 10 for `threads resolve`, 50 for `events read`, and no limit for `raw session`.
-- `--before <n>` sets how many messages `messages context` shows before the hit. The default is 3.
-- `--after <n>` does the same for messages after the hit.
-- `--rebuild` makes `sync` read every session again.
+- Results are unlimited by default. Use `--limit <n>` to cap lists, candidates, or search hits, or to read only the latest N events or raw records.
+- `messages context` returns the full thread by default. Set `--before <n>` or `--after <n>` independently to limit that side of the anchor. Use zero to omit a side.
+- `sync --rebuild` reads every session again. Run it once to refresh inferred titles and previews clipped by older versions.
+
+Search snippets contain the full message text.
 
 ## Use it from an agent
 

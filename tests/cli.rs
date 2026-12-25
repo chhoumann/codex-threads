@@ -333,7 +333,6 @@ fn messages_context_includes_messages_before_ordinal_two_and_accepts_bare_claude
     .unwrap();
     cli(home.path(), &["sync"], 0);
 
-    // Default --before 3 exceeds ordinal 2; before must still include m1.
     let ctx = cli(home.path(), &["messages", "context", "example:m2"], 0);
     assert_eq!(ctx["anchor"]["message_id"], "claude:example:m2");
     assert_eq!(ctx["before"].as_array().unwrap().len(), 1);
@@ -368,7 +367,7 @@ fn search_returns_match_snippet_for_huge_messages_and_skips_corrupted_lines() {
         snippet.contains("needle_token_xyz"),
         "expected snippet to include match, got: {snippet}"
     );
-    assert!(snippet.len() < 300, "snippet too long: {}", snippet.len());
+    assert!(snippet == huge_text.trim(), "search clipped the message");
 
     // A torn line is reported by line number and the rest of the archive still indexes.
     let line4 = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"after the tear"}]}}"#;
@@ -384,7 +383,8 @@ fn search_returns_match_snippet_for_huge_messages_and_skips_corrupted_lines() {
         (&warning["first_line"], &warning["lines"]),
         (&3.into(), &1.into())
     );
-    assert_eq!(hits(home.path(), "needle_token_xyz"), 1);
+    // The full inferred title contains the needle, so both messages match.
+    assert_eq!(hits(home.path(), "needle_token_xyz"), 2);
     assert_eq!(hits(home.path(), "tear"), 1);
 }
 
@@ -518,7 +518,7 @@ fn check_search_snippet(query: &str, expected: &str) {
 
 #[test]
 fn search_shows_distinctive_terms_in_json_and_text() {
-    check_search_snippet("common narwhal", "common narwhal");
+    check_search_snippet("common narwhal", "common\n\tnarwhal");
 }
 
 #[test]
@@ -1118,7 +1118,7 @@ fn sync_scans_while_another_process_upgrades_the_index() {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    // Keep the lock past the busy timeout while the sync is still reading archives.
+    // Keep the lock past the former five-second timeout while the sync is still reading archives.
     std::thread::sleep(std::time::Duration::from_secs(6));
     upgrade.execute_batch("ROLLBACK").unwrap();
     let mut writer = fs::OpenOptions::new()
@@ -1339,4 +1339,96 @@ fn extreme_limits_and_context_windows_are_clamped() {
     assert_eq!(events["count"], 2);
     let error = cli(home, &["threads", "list", "--limit", "-1"], 2);
     assert_eq!(error["error"]["code"], "invalid_arguments");
+}
+
+#[test]
+fn result_limits_and_context_windows_are_opt_in() {
+    let home = tempdir().unwrap();
+    let home = home.path();
+    let dir = home.join(".codex/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let message = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"shared"}]}}"#;
+    for i in 0..21 {
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":format!("thread{i}")}});
+        let count = if i == 0 { 51 } else { 1 };
+        fs::write(
+            dir.join(format!("{i}.jsonl")),
+            format!("{meta}\n{}", format!("{message}\n").repeat(count)),
+        )
+        .unwrap();
+    }
+    cli(home, &["sync"], 0);
+    for (flags, threads, messages, events) in
+        [(&[][..], 21, 71, 52), (&["--limit", "2"][..], 2, 2, 2)]
+    {
+        let run = |args: &[&str]| cli(home, &[args, flags].concat(), 0);
+        assert_eq!(run(&["threads", "list"]).as_array().unwrap().len(), threads);
+        assert_eq!(
+            run(&["threads", "resolve", "shared"])["matches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            threads
+        );
+        assert_eq!(run(&["messages", "search", "shared"])["count"], messages);
+        assert_eq!(run(&["events", "read", "thread0"])["count"], events);
+    }
+    for (flags, before, after) in [
+        (&[][..], 25, 25),
+        (&["--before", "0"][..], 0, 25),
+        (&["--after", "2"][..], 25, 2),
+    ] {
+        let ctx = cli(
+            home,
+            &[&["messages", "context", "thread0:m26"][..], flags].concat(),
+            0,
+        );
+        assert_eq!(ctx["before"].as_array().unwrap().len(), before);
+        assert_eq!(ctx["after"].as_array().unwrap().len(), after);
+    }
+}
+
+#[test]
+fn inferred_titles_and_previews_keep_the_entire_first_line() {
+    let home = indexed_home();
+    let home = home.path();
+    let title = format!("{} tail", "界".repeat(180));
+    for (file, word, id) in [
+        (CODEX, "cobalt", "codexid"),
+        (CLAUDE, "indigo", "claude:example"),
+    ] {
+        let path = home.join(file);
+        fs::write(
+            &path,
+            fs::read_to_string(&path).unwrap().replace(word, &title),
+        )
+        .unwrap();
+        cli(home, &["sync"], 0);
+        let report = cli(home, &["threads", "read", id], 0);
+        assert_eq!(report["thread"]["title"], title);
+        assert_eq!(report["messages"][0]["preview"], title);
+    }
+}
+
+#[test]
+fn sync_waits_for_a_writer_beyond_five_seconds() {
+    let home = indexed_home();
+    let db = rusqlite::Connection::open(home.path().join(".codex-threads/index.sqlite")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let sync = Command::new(env!("CARGO_BIN_EXE_codex-threads"))
+        .env("HOME", home.path())
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_HOME")
+        .args(["--json", "sync", "--rebuild"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    db.execute_batch("ROLLBACK").unwrap();
+    let output = sync.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
 }

@@ -427,12 +427,11 @@ pub fn infer_thread_id_from_path(path: &Path) -> Option<String> {
 }
 
 pub fn preview_text(text: &str) -> String {
-    let single_line = text
-        .lines()
+    text.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .unwrap_or_default();
-    truncate(single_line, 120)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn infer_title(text: Option<&str>) -> Option<String> {
@@ -457,28 +456,9 @@ fn infer_title(text: Option<&str>) -> Option<String> {
         {
             continue;
         }
-        return Some(truncate(line, 80));
+        return Some(line.to_owned());
     }
     None
-}
-
-pub fn truncate(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut chars = text.chars();
-    let mut prefix: String = chars.by_ref().take(max_chars.saturating_sub(1)).collect();
-    match chars.next() {
-        None => text.to_string(),
-        Some(last) if chars.next().is_none() => {
-            prefix.push(last);
-            prefix
-        }
-        Some(_) => {
-            prefix.push('…');
-            prefix
-        }
-    }
 }
 
 pub fn summarize_thread(parsed: &ParsedThread) -> ThreadSummary {
@@ -540,7 +520,6 @@ mod tests {
 
     use super::{
         clean_message_text, infer_title, load_raw_records, parse_thread_file, preview_text,
-        truncate,
     };
 
     #[cfg(unix)]
@@ -641,14 +620,6 @@ mod tests {
     fn preview_uses_first_non_empty_line() {
         let preview = preview_text("\n\nhello\nworld");
         assert_eq!(preview, "hello");
-    }
-
-    #[test]
-    fn truncate_handles_exact_and_long_unicode_strings() {
-        assert_eq!(truncate("hello", 5), "hello");
-        assert_eq!(truncate("hello!", 5), "hell…");
-        assert_eq!(truncate("héllo🌍!", 6), "héllo…");
-        assert_eq!(truncate("abc", 0), "");
     }
 
     #[test]
