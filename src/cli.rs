@@ -142,8 +142,15 @@ pub enum RawSubcommand {
 
 #[derive(Debug, Args)]
 pub struct ListArgs {
-    #[arg(long, help = "Maximum number of threads to return (default: all)")]
-    pub limit: Option<usize>,
+    #[arg(
+        long,
+        default_value_t = 20,
+        help = "Maximum number of threads to return"
+    )]
+    pub limit: usize,
+
+    #[arg(long, conflicts_with = "limit", help = "Return every thread")]
+    pub all: bool,
 }
 
 #[derive(Debug, Args)]
@@ -151,8 +158,15 @@ pub struct ResolveArgs {
     #[arg(help = "Thread ID, title fragment, or search keywords")]
     pub query: String,
 
-    #[arg(long, help = "Maximum number of candidate matches (default: all)")]
-    pub limit: Option<usize>,
+    #[arg(
+        long,
+        default_value_t = 10,
+        help = "Maximum number of candidate matches to return"
+    )]
+    pub limit: usize,
+
+    #[arg(long, conflicts_with = "limit", help = "Return every match")]
+    pub all: bool,
 }
 
 #[derive(Debug, Args)]

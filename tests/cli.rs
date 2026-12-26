@@ -1339,13 +1339,13 @@ fn extreme_limits_and_context_windows_are_clamped() {
 }
 
 #[test]
-fn result_limits_and_context_windows_are_opt_in() {
+fn reading_one_thread_returns_all_of_it_by_default() {
     let home = tempdir().unwrap();
     let home = home.path();
     let dir = home.join(".codex/sessions");
     fs::create_dir_all(&dir).unwrap();
     let message = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"shared"}]}}"#;
-    for i in 0..21 {
+    for i in 0..2 {
         let meta = serde_json::json!({"type":"session_meta","payload":{"id":format!("thread{i}")}});
         let count = if i == 0 { 51 } else { 1 };
         fs::write(
@@ -1355,17 +1355,9 @@ fn result_limits_and_context_windows_are_opt_in() {
         .unwrap();
     }
     cli(home, &["sync"], 0);
-    for (flags, threads, events) in [(&[][..], 21, 52), (&["--limit", "2"][..], 2, 2)] {
-        let run = |args: &[&str]| cli(home, &[args, flags].concat(), 0);
-        assert_eq!(run(&["threads", "list"]).as_array().unwrap().len(), threads);
-        assert_eq!(
-            run(&["threads", "resolve", "shared"])["matches"]
-                .as_array()
-                .unwrap()
-                .len(),
-            threads
-        );
-        assert_eq!(run(&["events", "read", "thread0"])["count"], events);
+    for (flags, events) in [(&[][..], 52), (&["--limit", "2"][..], 2)] {
+        let args = [&["events", "read", "thread0"][..], flags].concat();
+        assert_eq!(cli(home, &args, 0)["count"], events);
     }
     for (flags, before, after) in [
         (&[][..], 25, 25),
@@ -1443,13 +1435,12 @@ fn claude_home(sessions: &[&[&str]]) -> TempDir {
     home
 }
 
-/// Runs a text search and returns its stdout and stderr.
-fn search_text(home: &Path, args: &[&str]) -> (String, String) {
+/// Runs a command without parsing it and returns its stdout and stderr.
+fn output(home: &Path, args: &[&str]) -> (String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_codex-threads"))
         .env("HOME", home)
         .env_remove("CODEX_HOME")
         .env_remove("CLAUDE_HOME")
-        .args(["messages", "search"])
         .args(args)
         .output()
         .unwrap();
@@ -1458,6 +1449,10 @@ fn search_text(home: &Path, args: &[&str]) -> (String, String) {
         String::from_utf8(output.stdout).unwrap(),
         String::from_utf8(output.stderr).unwrap(),
     )
+}
+
+fn search_text(home: &Path, args: &[&str]) -> (String, String) {
+    output(home, &[&["messages", "search"], args].concat())
 }
 
 #[test]
@@ -1727,4 +1722,133 @@ fn search_rejects_all_together_with_a_limit() {
     );
     let message = error["error"]["message"].as_str().unwrap();
     assert!(message.contains("cannot be used with"), "{message}");
+}
+
+#[test]
+fn thread_commands_limit_by_default_and_count_the_rest() {
+    let list = &["threads", "list"][..];
+    let by_title = &["threads", "resolve", "Shared topic"][..];
+    let by_words = &["threads", "resolve", "reply common"][..];
+    // The total, the flags, and how many threads each command shows of it.
+    for (total, flags, listed, matched) in [
+        (21, &[][..], 20, 10),
+        (0, &[], 0, 0),
+        (1, &[], 1, 1),
+        (10, &[], 10, 10),
+        (11, &[], 11, 10),
+        (20, &[], 20, 10),
+        (21, &["--limit", "0"], 0, 0),
+        (21, &["--limit", "5"], 5, 5),
+        (21, &["--limit", "21"], 21, 21),
+        (21, &["--limit", "50"], 21, 21),
+        (21, &["--all"], 21, 21),
+    ] {
+        let titles = (0..total).map(|n| format!("Shared topic {n}"));
+        let texts = titles.collect::<Vec<_>>();
+        let messages = texts.iter().map(|title| [title, "a common reply"]);
+        let sessions = messages.collect::<Vec<_>>();
+        let sessions = sessions.iter().map(|session| &session[..]);
+        let home = claude_home(&sessions.collect::<Vec<_>>());
+
+        for (command, shown) in [(list, listed), (by_title, matched), (by_words, matched)] {
+            let more = total - shown;
+            let args = [command, flags].concat();
+            let case = format!("{args:?} with {total} threads");
+            let (text, notice) = output(home.path(), &args);
+            if total == 0 {
+                assert_eq!(text.lines().count(), 1, "{case}: {text}");
+                assert!(text.starts_with("No "), "{case}: {text}");
+            } else {
+                // Scripts count and split these lines, so nothing else may be on stdout.
+                assert_eq!(text.lines().count(), shown, "stdout lines for {case}");
+                assert!(text.lines().all(|line| line.starts_with("claude:s")));
+            }
+            assert_eq!(notice.lines().count(), usize::from(more > 0), "{case}");
+
+            let (json, json_notice) = output(home.path(), &[&["--json"], &args[..]].concat());
+            let report = serde_json::from_str::<Value>(&json).unwrap();
+            let hint = if command == list {
+                // v0.2.0 printed a bare array, so what it leaves out is reported on stderr.
+                assert_eq!(report.as_array().unwrap().len(), shown, "{case}");
+                let left_out = serde_json::from_str::<Value>(&json_notice).unwrap_or_default();
+                assert_eq!(left_out["more_threads"].as_u64().unwrap_or(0), more as u64);
+                assert_eq!(json_notice.lines().count(), notice.lines().count());
+                left_out["hint"].clone()
+            } else {
+                assert_eq!(report["matches"].as_array().unwrap().len(), shown, "{case}");
+                assert_eq!(report["more_matches"], more, "{case}");
+                assert_eq!(report["resolved"], total == 1, "{case}");
+                assert_eq!(report["resolved_thread_id"].is_string(), total == 1);
+                assert_eq!(json_notice, "", "{case}");
+                report["hint"].clone()
+            };
+            assert_eq!(
+                hint.as_str().unwrap_or_default(),
+                notice.trim_end(),
+                "{case}"
+            );
+            if more > 0 {
+                assert!(notice.starts_with(&format!("{more} more ")), "{notice}");
+                assert!(notice.contains("--limit") && notice.contains("--all"));
+            }
+        }
+    }
+}
+
+#[test]
+fn thread_commands_count_only_the_selected_source() {
+    let home = claude_home(&[&["shared"], &["shared"], &["shared"]]);
+    let home = home.path();
+    write_rollout(home, ".codex/sessions/m", ROLLOUT_ID, "jsonl", "shared");
+    cli(home, &["sync"], 0);
+    for (source, more) in [("all", 3), ("claude", 2), ("codex", 0)] {
+        for command in [&["list"][..], &["resolve", "shared"]] {
+            let args = [&["--source", source, "threads"], command, &["--limit", "1"]].concat();
+            let (_, notice) = output(home, &args);
+            let expected = (more > 0).then(|| format!("{more} more "));
+            assert!(
+                notice.starts_with(&expected.unwrap_or_default()),
+                "{args:?}: {notice}"
+            );
+            assert_eq!(notice.is_empty(), more == 0, "{args:?}: {notice}");
+        }
+    }
+}
+
+#[test]
+fn a_unique_thread_resolves_whatever_the_limit() {
+    let home = claude_home(&[&["cobalt one"], &["cobalt two"]]);
+    for (query, limit, shown, more) in [
+        ("cobalt", "1", 1, 1),
+        ("cobalt", "0", 0, 2),
+        ("two", "1", 1, 0),
+        ("two", "0", 1, 0),
+        ("claude:s0", "0", 1, 0),
+    ] {
+        let args = ["threads", "resolve", query, "--limit", limit];
+        let report = cli(home.path(), &args, 0);
+        assert_eq!(
+            report["matches"].as_array().unwrap().len(),
+            shown,
+            "{args:?}"
+        );
+        assert_eq!(report["more_matches"], more, "{args:?}");
+        assert_eq!(report["resolved"], more == 0, "{args:?}");
+        assert_eq!(
+            report["resolved_thread_id"].is_string(),
+            more == 0,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn thread_commands_reject_all_together_with_a_limit() {
+    let home = indexed_home();
+    for command in [&["threads", "list"][..], &["threads", "resolve", "cobalt"]] {
+        let args = [command, &["--all", "--limit", "5"]].concat();
+        let error = cli(home.path(), &args, 2);
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains("cannot be used with"), "{message}");
+    }
 }

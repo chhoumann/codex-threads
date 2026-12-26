@@ -73,11 +73,23 @@ pub struct ThreadSummary {
     pub assistant_message_count: usize,
 }
 
+/// `--json` prints `threads` on stdout as the bare array that scripts have read since the
+/// first release, and the other fields on stderr.
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadListReport {
+    #[serde(skip)]
+    pub threads: Vec<ThreadSummary>,
+    pub more_threads: usize,
+    pub hint: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ResolveReport {
     pub query: String,
     pub resolved: bool,
     pub resolved_thread_id: Option<String>,
+    pub more_matches: usize,
+    pub hint: Option<String>,
     pub matches: Vec<ThreadSummary>,
 }
 

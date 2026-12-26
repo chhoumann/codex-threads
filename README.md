@@ -71,8 +71,9 @@ Flags for every command:
 
 Flags for some commands:
 
-- `messages search` shows the first 20 hits as short excerpts around the match and says on stderr how many more there are. Change the number with `--limit <n>`, or use `--all` for every hit with its full text.
-- Other commands return everything by default. Use `--limit <n>` to cap lists or candidates, or to read only the latest N events or raw records.
+- `messages search` and `threads list` show the first 20 results, and `threads resolve` the first 10. They say on stderr how many more there are. Change the number with `--limit <n>`, or use `--all` for everything.
+- `messages search` shows short excerpts around the match. `--all` also gives the full text.
+- Commands that read one thread return all of it by default. Use `--limit <n>` to read only the latest N events or raw records.
 - `messages context` returns the full thread by default. Set `--before <n>` or `--after <n>` independently to limit that side of the anchor. Use zero to omit a side.
 - `sync --rebuild` reads every session again. Run it once to refresh inferred titles and previews clipped by older versions.
 
@@ -98,7 +99,9 @@ $ codex-threads --json threads resolve "duplicate charges" |
 
 `resolved_thread_id` is set only when exactly one thread matches, even if `--limit` hides the others.
 
-`messages search` reports what it left out. `count` is the number of hits returned and `more_hits` the number that were not. On each hit, `snippet_truncated` and `thread_title_truncated` say whether that text was shortened, and `message.text` is always complete. `hint` names the options that show the rest, or is `null` when nothing was left out.
+Results that were left out are counted in `more_hits` for `messages search` and `more_matches` for `threads resolve`. `hint` names the options that show the rest, or is `null` when nothing was left out. `threads list` prints a plain array, so it writes `{"more_threads": 980, "hint": "..."}` to stderr instead, and only if threads were left out.
+
+In `messages search`, `count` is the number of hits returned. On each hit, `snippet_truncated` and `thread_title_truncated` say whether that text was shortened, and `message.text` is always complete.
 
 Errors are JSON too, as `{"error": {"code": "...", "message": "..."}, "ok": false}`. Failed commands exit with status 1 and invalid arguments with status 2.
 
