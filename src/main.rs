@@ -1,6 +1,7 @@
 mod app;
 mod claude;
 mod cli;
+mod excerpt;
 mod index;
 mod jsonl;
 mod model;

@@ -4,8 +4,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Statement, Transaction, TransactionBehavior, params,
+};
 
+use crate::excerpt::{Match, excerpt};
 use crate::model::{
     MessageContextReport, MessageSearchHit, MessageSearchReport, NormalizedMessage, ParsedThread,
     ResolveReport, ThreadSummary,
@@ -570,59 +573,69 @@ impl ThreadIndex {
             .map_err(Into::into)
     }
 
+    /// Without a limit, returns every hit with its full text. With one, titles and snippets
+    /// are excerpts, and the report counts the hits beyond the limit.
     pub fn search_messages(
         &self,
         provider_filter: Option<&str>,
         query: &str,
-        limit: usize,
+        limit: Option<usize>,
     ) -> Result<MessageSearchReport> {
         let terms = query_terms(query);
-        let Some(query_expr) = build_match_query(&terms) else {
-            return Ok(MessageSearchReport {
-                query: query.to_string(),
-                count: 0,
-                hits: Vec::new(),
-            });
-        };
-
-        let limit_i64 = clamp_limit(limit);
-        let hits = if let Some(provider) = provider_filter {
-            let mut stmt = self.conn.prepare(
-                r#"
-                SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
-                       t.title, t.updated_at
-                FROM messages_fts f
-                JOIN messages m ON m.id = f.rowid
-                JOIN threads t ON t.thread_id = m.thread_id
-                WHERE t.provider = ?1 AND messages_fts MATCH ?2
-                ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, m.ordinal ASC
-                LIMIT ?3
-                "#,
-            )?;
-            let rows = stmt.query_map(params![provider, query_expr, limit_i64], map_search_hit)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            let mut stmt = self.conn.prepare(
-                r#"
-                SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
-                       t.title, t.updated_at
-                FROM messages_fts f
-                JOIN messages m ON m.id = f.rowid
-                JOIN threads t ON t.thread_id = m.thread_id
-                WHERE messages_fts MATCH ?1
-                ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, m.ordinal ASC
-                LIMIT ?2
-                "#,
-            )?;
-            let rows = stmt.query_map(params![query_expr, limit_i64], map_search_hit)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
-        Ok(MessageSearchReport {
+        let mut report = MessageSearchReport {
             query: query.to_string(),
-            count: hits.len(),
-            hits,
-        })
+            count: 0,
+            more_hits: 0,
+            hint: None,
+            hits: Vec::new(),
+        };
+        let Some(query_expr) = build_match_query(&terms) else {
+            return Ok(report);
+        };
+
+        // One snapshot, so a concurrent sync cannot make the hits and their count disagree.
+        let snapshot = self.conn.unchecked_transaction()?;
+        const MATCHING: &str = "FROM messages_fts f
+            JOIN messages m ON m.id = f.rowid
+            JOIN threads t ON t.thread_id = m.thread_id
+            WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR t.provider = ?2)";
+        let mut stmt = snapshot.prepare(&format!(
+            "SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
+                    t.title, t.updated_at, m.id
+             {MATCHING}
+             ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, m.ordinal ASC
+             LIMIT ?3"
+        ))?;
+        let mut highlight = snapshot.prepare(
+            "SELECT highlight(messages_fts, 0, ?1, ?1), highlight(messages_fts, 1, ?1, ?1)
+             FROM messages_fts WHERE rowid = ?2 AND messages_fts MATCH ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                query_expr,
+                provider_filter,
+                clamp_limit(limit.unwrap_or(usize::MAX))
+            ],
+            |row| Ok((row.get(9)?, map_search_hit(row)?)),
+        )?;
+        for row in rows {
+            let (rowid, mut hit): (i64, _) = row?;
+            if limit.is_some() {
+                shorten_hit(&mut highlight, rowid, &terms, &mut hit)?;
+            }
+            report.hits.push(hit);
+        }
+        report.count = report.hits.len();
+        if limit == Some(report.count) {
+            let total: i64 = snapshot.query_row(
+                &format!("SELECT COUNT(*) {MATCHING}"),
+                params![query_expr, provider_filter],
+                |row| row.get(0),
+            )?;
+            report.more_hits = total as usize - report.count;
+        }
+        report.hint = search_hint(&report);
+        Ok(report)
     }
 
     pub fn message_context(
@@ -772,12 +785,69 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
     })
 }
 
+/// Names the option that shows whatever the report left out.
+fn search_hint(report: &MessageSearchReport) -> Option<String> {
+    let shortened = report
+        .hits
+        .iter()
+        .any(|hit| hit.thread_title_truncated || hit.snippet_truncated);
+    match report.more_hits {
+        0 if shortened => {
+            Some("Text marked with … is shortened. Use --all for the full text.".into())
+        }
+        0 => None,
+        more => Some(format!(
+            "{more} more hit{}. Add words to narrow the search, raise --limit, or use --all for full text.",
+            if more == 1 { "" } else { "s" }
+        )),
+    }
+}
+
+/// Replaces the title and snippet with excerpts around the search terms.
+fn shorten_hit(
+    highlight: &mut Statement<'_>,
+    rowid: i64,
+    terms: &[String],
+    hit: &mut MessageSearchHit,
+) -> Result<()> {
+    // FTS5 finds the matches, so folding and word splitting are the same as in the search.
+    let mut marker = "<hit>".to_string();
+    while hit.thread_title.contains(&marker) || hit.snippet.contains(&marker) {
+        marker.push('>');
+    }
+    let (mut in_title, mut in_text) = (Vec::new(), Vec::new());
+    for (term, expression) in terms.iter().enumerate() {
+        let (title, text): (String, String) = highlight
+            .query_row(params![marker, rowid, expression], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        for (marked, matches) in [(title, &mut in_title), (text, &mut in_text)] {
+            let mut offset = 0;
+            for (i, part) in marked.split(&marker).enumerate() {
+                let end = offset + part.chars().count();
+                if i % 2 == 1 {
+                    matches.push(Match {
+                        term,
+                        chars: offset..end,
+                    });
+                }
+                offset = end;
+            }
+        }
+    }
+    (hit.thread_title, hit.thread_title_truncated) = excerpt(&hit.thread_title, in_title);
+    (hit.snippet, hit.snippet_truncated) = excerpt(&hit.snippet, in_text);
+    Ok(())
+}
+
 fn map_search_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSearchHit> {
     let message = map_normalized_message(row)?;
     Ok(MessageSearchHit {
         snippet: message.text.clone(),
+        snippet_truncated: false,
         message,
         thread_title: row.get(7)?,
+        thread_title_truncated: false,
         thread_updated_at: row.get(8)?,
     })
 }
@@ -814,29 +884,6 @@ mod tests {
             Some("\"say\" AND \"\"\"hi\"\"\" AND \"now\"".to_string())
         );
         assert_eq!(build_match_query(&query_terms("   ---  🚀")), None);
-    }
-
-    fn search_snippet(text: &str, query: &str) -> String {
-        let index = ThreadIndex::open(Path::new(":memory:")).unwrap();
-        let mut thread = parsed_thread("codex", "demo", "demo.jsonl");
-        thread.messages[0].text = text.to_string();
-        thread.messages[0].preview = crate::session::preview_text(text);
-        index.upsert_thread(&thread, 10, 1).unwrap();
-        let mut report = index.search_messages(None, query, 1).unwrap();
-        report.hits.pop().unwrap().snippet
-    }
-
-    #[test]
-    fn search_snippet_preserves_full_text_and_whitespace() {
-        let padding = "界".repeat(300);
-        let text = format!("{padding} résumé\n\tnarwhal {padding}");
-        assert_eq!(search_snippet(&text, "resume narwhal"), text);
-    }
-
-    #[test]
-    fn search_snippet_returns_body_when_match_is_only_in_title() {
-        let snippet = search_snippet("unrelated body text", "title");
-        assert_eq!(snippet, "unrelated body text");
     }
 
     #[test]

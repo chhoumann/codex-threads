@@ -93,9 +93,14 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
                 let report = index.search_messages(
                     paths.source.provider_filter(),
                     &args.query,
-                    args.limit.unwrap_or(usize::MAX),
+                    (!args.all).then_some(args.limit),
                 )?;
-                print_output(&cli, &report, Some(render_search(&report)))
+                print_output(&cli, &report, render_search(&report))?;
+                // Keep the notice off stdout, where scripts count and split the hit lines.
+                if let Some(hint) = report.hint.filter(|_| !cli.json) {
+                    eprintln!("{hint}");
+                }
+                Ok(())
             }
             MessagesSubcommand::Context(args) => {
                 let index = open_index(&paths)?;
@@ -682,21 +687,18 @@ fn render_thread(report: &ThreadReadReport) -> String {
     lines.join("\n")
 }
 
-fn render_search(report: &MessageSearchReport) -> String {
+/// Returns nothing if `--limit 0` hid every hit.
+fn render_search(report: &MessageSearchReport) -> Option<String> {
     if report.hits.is_empty() {
-        return format!("No messages matched: {}", report.query);
+        return (report.more_hits == 0).then(|| format!("No messages matched: {}", report.query));
     }
-    report
-        .hits
-        .iter()
-        .map(|hit| {
-            format!(
-                "{}  {}  [{}] {}",
-                hit.message.message_id, hit.thread_title, hit.message.role, hit.snippet
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let lines = report.hits.iter().map(|hit| {
+        format!(
+            "{}  {}  [{}] {}",
+            hit.message.message_id, hit.thread_title, hit.message.role, hit.snippet
+        )
+    });
+    Some(lines.collect::<Vec<_>>().join("\n"))
 }
 
 fn render_context(report: &MessageContextReport) -> String {
