@@ -1443,7 +1443,8 @@ fn claude_home(sessions: &[&[&str]]) -> TempDir {
     home
 }
 
-fn search_text(home: &Path, args: &[&str]) -> String {
+/// Runs a text search and returns its stdout and stderr.
+fn search_text(home: &Path, args: &[&str]) -> (String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_codex-threads"))
         .env("HOME", home)
         .env_remove("CODEX_HOME")
@@ -1453,7 +1454,10 @@ fn search_text(home: &Path, args: &[&str]) -> String {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    String::from_utf8(output.stdout).unwrap()
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
 }
 
 #[test]
@@ -1487,14 +1491,21 @@ fn search_shows_twenty_hits_and_counts_the_rest() {
         let hint = report["hint"].as_str();
         assert_eq!(hint.is_some(), more > 0, "{case}: {hint:?}");
 
-        let text = search_text(home.path(), &args);
-        let listed = text.lines().filter(|line| line.contains("[user]")).count();
-        assert_eq!(listed, count, "{case}: {text}");
-        assert_eq!(text.contains("No messages matched"), total == 0, "{case}");
+        let (text, notice) = search_text(home.path(), &args);
+        if total == 0 {
+            assert!(text.starts_with("No messages matched"), "{case}: {text}");
+        } else {
+            // Scripts count and split these lines, so nothing else may be on stdout.
+            assert_eq!(text.lines().count(), count, "stdout lines for {case}");
+            assert!(text.lines().all(|line| line.contains("[user]")), "{text}");
+        }
+        assert_eq!(notice.trim_end(), hint.unwrap_or_default(), "{case}");
         if let Some(hint) = hint {
             assert!(hint.contains(&format!("{more} more hit")), "{case}: {hint}");
-            assert!(hint.contains("--all"), "{case}: {hint}");
-            assert!(text.trim_end().ends_with(hint), "{case}: {text}");
+            let options = ["Add words", "--limit", "--all"].map(|option| hint.find(option));
+            assert!(options[0].is_some(), "no advice to narrow: {hint}");
+            assert!(options.is_sorted(), "largest output offered first: {hint}");
+            assert!(!hint.contains('\n') && hint.len() <= 100, "{hint}");
         }
     }
 }
@@ -1565,7 +1576,7 @@ fn search_excerpts_keep_the_match_and_say_when_they_are_shortened() {
         (
             &*format!("start\n{padding}{token} {padding}"),
             &token,
-            &token,
+            &token[..160],
             true,
         ),
         // Far apart, the rarer word says more about the hit.
@@ -1602,10 +1613,9 @@ fn search_excerpts_keep_the_match_and_say_when_they_are_shortened() {
         let hit = &report["hits"][0];
         let snippet = hit["snippet"].as_str().unwrap();
         assert!(snippet.contains(expected), "no {expected} in: {snippet}");
-        assert!(
-            snippet.chars().count() <= 170 + expected.len(),
-            "long excerpt: {snippet}"
-        );
+        // 160, an ellipsis at each end, and the rest of a letter at each end.
+        let length = snippet.chars().count();
+        assert!(length <= 166, "{length} characters: {snippet}");
         assert_eq!(hit["snippet_truncated"], shortened, "{snippet}");
         assert_eq!(snippet.contains('…'), shortened, "{snippet}");
         assert_eq!(report["hint"].is_string(), shortened, "{snippet}");
@@ -1618,12 +1628,9 @@ fn search_excerpts_keep_the_match_and_say_when_they_are_shortened() {
             "message.text is always complete"
         );
 
-        let output = search_text(home.path(), &[query]);
-        assert!(
-            output.lines().next().unwrap().ends_with(snippet),
-            "{output}"
-        );
-        assert_eq!(output.contains("--all"), shortened, "{output}");
+        let (output, notice) = search_text(home.path(), &[query]);
+        assert!(output.trim_end().ends_with(snippet), "{output}");
+        assert_eq!(notice.contains("--all"), shortened, "{notice}");
 
         let full = cli(home.path(), &["messages", "search", query, "--all"], 0);
         assert_eq!(
@@ -1634,6 +1641,41 @@ fn search_excerpts_keep_the_match_and_say_when_they_are_shortened() {
         assert_eq!(full["hits"][0]["snippet_truncated"], false);
         assert_eq!(full["hint"], Value::Null);
     }
+}
+
+#[test]
+fn search_excerpts_stay_short_when_the_match_is_long() {
+    // FTS5 reports overlapping matches as one, and a phrase match spans any separators.
+    let separated = format!("foo{}bar", "=".repeat(100_000));
+    for (text, query) in [
+        (&*"0.0 ".repeat(20_000), "0.0"),
+        (&*"ha-".repeat(20_000), "ha-ha"),
+        (&*separated, "foo.bar"),
+    ] {
+        let home = claude_home(&[&[text]]);
+        let report = cli(home.path(), &["messages", "search", query], 0);
+        let hit = &report["hits"][0];
+        for field in ["snippet", "thread_title"] {
+            let shown = hit[field].as_str().unwrap();
+            let length = shown.chars().count();
+            assert!(length <= 162, "{field} for {query}: {length} characters");
+            assert!(shown.starts_with(&text[..100]), "{field}: {shown}");
+            assert_eq!(hit[format!("{field}_truncated")], true, "{field}");
+        }
+    }
+}
+
+#[test]
+fn search_reports_an_excerpt_as_shortened_only_if_text_is_missing() {
+    // One character over the width, but the last one is an accent that has to stay.
+    let text = format!("needle {}\u{301}", "a".repeat(153));
+    let home = claude_home(&[&[&text]]);
+    let report = cli(home.path(), &["messages", "search", "needle"], 0);
+    let hit = &report["hits"][0];
+    assert_eq!(hit["snippet"], text);
+    assert_eq!(hit["snippet_truncated"], false, "nothing was left out");
+    assert_eq!(hit["thread_title_truncated"], false, "nothing was left out");
+    assert_eq!(report["hint"], Value::Null);
 }
 
 #[test]

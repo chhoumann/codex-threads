@@ -71,7 +71,7 @@ Flags for every command:
 
 Flags for some commands:
 
-- `messages search` shows the first 20 hits as short excerpts around the match and says how many more there are. Change the number with `--limit <n>`, or use `--all` for every hit with its full text.
+- `messages search` shows the first 20 hits as short excerpts around the match and says on stderr how many more there are. Change the number with `--limit <n>`, or use `--all` for every hit with its full text.
 - Other commands return everything by default. Use `--limit <n>` to cap lists or candidates, or to read only the latest N events or raw records.
 - `messages context` returns the full thread by default. Set `--before <n>` or `--after <n>` independently to limit that side of the anchor. Use zero to omit a side.
 - `sync --rebuild` reads every session again. Run it once to refresh inferred titles and previews clipped by older versions.

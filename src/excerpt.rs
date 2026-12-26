@@ -5,7 +5,8 @@ use std::ops::Range;
 
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
-/// Characters kept, unless the match itself is longer. Two lines of an 80-column terminal.
+/// Most characters kept, not counting `…` and the rest of a letter at each end. Two lines
+/// of an 80-column terminal.
 const WIDTH: usize = 160;
 
 /// An occurrence of a search term, in characters from the start of the text.
@@ -22,11 +23,10 @@ pub fn excerpt(text: &str, matches: Vec<Match>) -> (String, bool) {
         return (one_line(text), false);
     }
     let shown = best_span(matches);
-    let width = WIDTH.max(shown.len());
     let start = shown
         .start
-        .saturating_sub((width - shown.len()) / 2)
-        .min(length - width);
+        .saturating_sub((WIDTH - shown.len()) / 2)
+        .min(length - WIDTH);
     let byte = |chars| {
         text.char_indices()
             .nth(chars)
@@ -35,7 +35,7 @@ pub fn excerpt(text: &str, matches: Vec<Match>) -> (String, bool) {
     let (shown, mut start, mut end) = (
         byte(shown.start)..byte(shown.end),
         byte(start),
-        byte(start + width),
+        byte(start + WIDTH),
     );
 
     // Cut at a nearby space. Chinese text and long paths may not have one.
@@ -54,13 +54,15 @@ pub fn excerpt(text: &str, matches: Vec<Match>) -> (String, bool) {
     }
 
     let mut out = one_line(&text[start..end]);
-    if start > 0 {
+    let cut_before = !text[..start].trim().is_empty();
+    let cut_after = !text[end..].trim().is_empty();
+    if cut_before {
         out.insert(0, '…');
     }
-    if end < text.len() {
+    if cut_after {
         out.push('…');
     }
-    (out, true)
+    (out, cut_before || cut_after)
 }
 
 /// `at`, moved in the direction of `step` if it would separate a letter from its accents.
@@ -89,7 +91,10 @@ fn best_span(mut matches: Vec<Match>) -> Range<usize> {
     matches.sort_unstable_by_key(|found| (found.chars.start, found.chars.end));
     let mut latest: HashMap<usize, Range<usize>> = HashMap::new();
     let mut best = None;
-    for Match { term, chars } in matches {
+    for Match { term, mut chars } in matches {
+        // FTS5 joins overlapping matches, and a phrase match includes everything between
+        // its words, so one match can be as long as the message.
+        chars.end = chars.end.min(chars.start + WIDTH);
         latest.retain(|_, other| chars.end.saturating_sub(other.start) <= WIDTH);
         latest.insert(term, chars.clone());
         let start = latest.values().map(|other| other.start).min();

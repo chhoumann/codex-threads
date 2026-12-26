@@ -797,7 +797,7 @@ fn search_hint(report: &MessageSearchReport) -> Option<String> {
         }
         0 => None,
         more => Some(format!(
-            "{more} more hit{}. Raise --limit to see more, or use --all for every hit with its full text.",
+            "{more} more hit{}. Add words to narrow the search, raise --limit, or use --all for full text.",
             if more == 1 { "" } else { "s" }
         )),
     }
