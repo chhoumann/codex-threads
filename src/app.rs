@@ -96,7 +96,7 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
                     (!args.all).then_some(args.limit),
                 )?;
                 print_output(&cli, &report, render_search(&report))?;
-                // Keep stdout to one line per hit, so scripts can count and split them.
+                // Keep the notice off stdout, where scripts count and split the hit lines.
                 if let Some(hint) = report.hint.filter(|_| !cli.json) {
                     eprintln!("{hint}");
                 }

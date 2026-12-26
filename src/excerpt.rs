@@ -80,7 +80,8 @@ fn letter_boundary(
 }
 
 /// The shortest stretch holding the most distinct terms within `WIDTH`. When terms only
-/// occur far apart, the one with the fewest occurrences says the most about the hit.
+/// occur far apart, the one with the fewest occurrences says the most about the hit. Among
+/// equally rare ones, the longest is the most specific, unless it fills all of `WIDTH`.
 fn best_span(mut matches: Vec<Match>) -> Range<usize> {
     use std::cmp::Reverse;
 
@@ -101,7 +102,7 @@ fn best_span(mut matches: Vec<Match>) -> Range<usize> {
         let end = latest.values().map(|other| other.end).max();
         let span = start.unwrap_or(chars.start)..end.unwrap_or(chars.end);
         let score = if latest.len() == 1 {
-            (1, Reverse(frequency[&term]), span.len())
+            (1, Reverse(frequency[&term]), span.len() % WIDTH)
         } else {
             (latest.len(), Reverse(span.len()), 0)
         };

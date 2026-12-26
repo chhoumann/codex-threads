@@ -1586,6 +1586,26 @@ fn search_excerpts_keep_the_match_and_say_when_they_are_shortened() {
             "cat",
             true,
         ),
+        // Equally rare, the longer word is the more specific one.
+        (
+            &*format!("the {padding}narwhal {padding}"),
+            "the narwhal",
+            "narwhal",
+            true,
+        ),
+        // A match that fills the excerpt must not hide the other word.
+        (
+            &*format!("{}needle", "0.0 ".repeat(20_000)),
+            "0.0 needle",
+            "0.0 0.0 needle",
+            true,
+        ),
+        (
+            &*format!("foo{}bar needle", "=".repeat(500)),
+            "foo.bar needle",
+            "==bar needle",
+            true,
+        ),
         // Little room is left beside the match, and still no word is cut in half.
         (
             &*format!("{padding}alpha {}omega tail {padding}", "mid ".repeat(36)),
