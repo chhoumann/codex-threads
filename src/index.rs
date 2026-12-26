@@ -4,11 +4,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Statement, Transaction, TransactionBehavior, params,
+};
 
+use crate::excerpt::{Match, excerpt};
 use crate::model::{
     MessageContextReport, MessageSearchHit, MessageSearchReport, NormalizedMessage, ParsedThread,
-    ResolveReport, ThreadSummary,
+    ResolveReport, ThreadListReport, ThreadSummary,
 };
 
 pub struct ThreadIndex {
@@ -359,129 +362,107 @@ impl ThreadIndex {
         }
     }
 
+    /// Every thread without a limit, or that many of the most recent ones and a count of
+    /// the rest.
     pub fn list_threads(
         &self,
         provider_filter: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<ThreadSummary>> {
-        if let Some(provider) = provider_filter {
-            let mut stmt = self.conn.prepare(
-                r#"
-                SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
-                       message_count, user_message_count, assistant_message_count
-                FROM threads
-                WHERE provider = ?1
-                ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
-                LIMIT ?2
-                "#,
-            )?;
-            map_thread_rows(&mut stmt, params![provider, clamp_limit(limit)])
-        } else {
-            let mut stmt = self.conn.prepare(
-                r#"
-                SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
-                       message_count, user_message_count, assistant_message_count
-                FROM threads
-                ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
-                LIMIT ?1
-                "#,
-            )?;
-            map_thread_rows(&mut stmt, params![clamp_limit(limit)])
-        }
+        limit: Option<usize>,
+    ) -> Result<ThreadListReport> {
+        let (threads, more_threads) =
+            self.threads_where("?1 IS NULL", None, provider_filter, limit)?;
+        Ok(ThreadListReport {
+            hint: more_hint(
+                more_threads,
+                ["thread", "threads"],
+                "Raise --limit, or use --all for every thread.",
+            ),
+            threads,
+            more_threads,
+        })
     }
 
     pub fn resolve_threads(
         &self,
         provider_filter: Option<&str>,
         query: &str,
-        limit: usize,
+        limit: Option<usize>,
     ) -> Result<ResolveReport> {
         let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(ResolveReport {
-                query: query.to_string(),
-                resolved: false,
-                resolved_thread_id: None,
-                matches: Vec::new(),
-            });
-        }
-
-        let fragment = trimmed.to_lowercase();
-        // Fetch one extra row so a truncated list never looks like a unique match.
-        let limit_i64 = clamp_limit(limit.max(2));
-        let mut matches = if let Some(provider) = provider_filter {
-            let mut stmt = self.conn.prepare(
-                r#"
-                SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
-                       message_count, user_message_count, assistant_message_count
-                FROM threads
-                WHERE provider = ?1 AND instr(unicode_lower(title), ?2) > 0
-                ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
-                LIMIT ?3
-                "#,
+        let (mut matches, mut more_matches) = (Vec::new(), 0);
+        if !trimmed.is_empty() {
+            // Fetch at least one, because a unique match is shown whatever the limit.
+            let fetched = limit.map(|limit| limit.max(1));
+            (matches, more_matches) = self.threads_where(
+                "instr(unicode_lower(title), ?1) > 0",
+                Some(&trimmed.to_lowercase()),
+                provider_filter,
+                fetched,
             )?;
-            map_thread_rows(&mut stmt, params![provider, fragment, limit_i64])?
-        } else {
-            let mut stmt = self.conn.prepare(
-                r#"
-                SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
-                       message_count, user_message_count, assistant_message_count
-                FROM threads
-                WHERE instr(unicode_lower(title), ?1) > 0
-                ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
-                LIMIT ?2
-                "#,
-            )?;
-            map_thread_rows(&mut stmt, params![fragment, limit_i64])?
-        };
-
-        if matches.is_empty() {
-            let query_expr = build_match_query(&query_terms(trimmed));
-            if let Some(query_expr) = query_expr {
-                matches = if let Some(provider) = provider_filter {
-                    let mut stmt = self.conn.prepare(
-                        r#"
-                        SELECT t.thread_id, t.provider, t.title, t.updated_at, t.source_kind, t.path, t.cwd,
-                               t.message_count, t.user_message_count, t.assistant_message_count
-                        FROM threads t
-                        WHERE t.provider = ?1 AND t.thread_id IN (
-                            SELECT m.thread_id FROM messages_fts f
-                            JOIN messages m ON m.id = f.rowid WHERE messages_fts MATCH ?2
-                        )
-                        ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, t.thread_id DESC
-                        LIMIT ?3
-                        "#,
-                    )?;
-                    map_thread_rows(&mut stmt, params![provider, query_expr, limit_i64])?
-                } else {
-                    let mut stmt = self.conn.prepare(
-                        r#"
-                        SELECT t.thread_id, t.provider, t.title, t.updated_at, t.source_kind, t.path, t.cwd,
-                               t.message_count, t.user_message_count, t.assistant_message_count
-                        FROM threads t
-                        WHERE t.thread_id IN (
-                            SELECT m.thread_id FROM messages_fts f
-                            JOIN messages m ON m.id = f.rowid WHERE messages_fts MATCH ?1
-                        )
-                        ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, t.thread_id DESC
-                        LIMIT ?2
-                        "#,
-                    )?;
-                    map_thread_rows(&mut stmt, params![query_expr, limit_i64])?
-                };
+            if matches.is_empty()
+                && let Some(query_expr) = build_match_query(&query_terms(trimmed))
+            {
+                (matches, more_matches) = self.threads_where(
+                    "thread_id IN (
+                        SELECT m.thread_id FROM messages_fts f
+                        JOIN messages m ON m.id = f.rowid WHERE messages_fts MATCH ?1
+                    )",
+                    Some(&query_expr),
+                    provider_filter,
+                    fetched,
+                )?;
             }
         }
 
-        let resolved = matches.len() == 1;
-        let resolved_thread_id = resolved.then(|| matches[0].thread_id.clone());
-        matches.truncate(limit.max(usize::from(resolved)));
-
+        let resolved = matches.len() == 1 && more_matches == 0;
+        if !resolved && limit == Some(0) {
+            more_matches += matches.len();
+            matches.clear();
+        }
         Ok(ResolveReport {
             query: query.to_string(),
             resolved,
-            resolved_thread_id,
+            resolved_thread_id: resolved.then(|| matches[0].thread_id.clone()),
+            more_matches,
+            hint: more_hint(
+                more_matches,
+                ["match", "matches"],
+                "Add words to narrow the search, raise --limit, or use --all for every match.",
+            ),
             matches,
         })
+    }
+
+    /// The most recent threads that meet `condition`, where `?1` is `query`, and how many
+    /// more there are beyond the limit.
+    fn threads_where(
+        &self,
+        condition: &str,
+        query: Option<&str>,
+        provider_filter: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<(Vec<ThreadSummary>, usize)> {
+        // One snapshot, so a concurrent sync cannot make the threads and their count disagree.
+        let snapshot = self.conn.unchecked_transaction()?;
+        let matching = format!("FROM threads WHERE {condition} AND (?2 IS NULL OR provider = ?2)");
+        let mut stmt = snapshot.prepare(&format!(
+            "SELECT thread_id, provider, title, updated_at, source_kind, path, cwd,
+                    message_count, user_message_count, assistant_message_count
+             {matching}
+             ORDER BY COALESCE(updated_at, session_timestamp) DESC, thread_id DESC
+             LIMIT ?3"
+        ))?;
+        let limit_i64 = clamp_limit(limit.unwrap_or(usize::MAX));
+        let threads = map_thread_rows(&mut stmt, params![query, provider_filter, limit_i64])?;
+        let more = count_more(
+            &snapshot,
+            &matching,
+            query,
+            provider_filter,
+            threads.len(),
+            limit,
+        )?;
+        Ok((threads, more))
     }
 
     pub fn get_thread(
@@ -570,59 +551,69 @@ impl ThreadIndex {
             .map_err(Into::into)
     }
 
+    /// Without a limit, returns every hit with its full text. With one, titles and snippets
+    /// are excerpts, and the report counts the hits beyond the limit.
     pub fn search_messages(
         &self,
         provider_filter: Option<&str>,
         query: &str,
-        limit: usize,
+        limit: Option<usize>,
     ) -> Result<MessageSearchReport> {
         let terms = query_terms(query);
-        let Some(query_expr) = build_match_query(&terms) else {
-            return Ok(MessageSearchReport {
-                query: query.to_string(),
-                count: 0,
-                hits: Vec::new(),
-            });
-        };
-
-        let limit_i64 = clamp_limit(limit);
-        let hits = if let Some(provider) = provider_filter {
-            let mut stmt = self.conn.prepare(
-                r#"
-                SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
-                       t.title, t.updated_at
-                FROM messages_fts f
-                JOIN messages m ON m.id = f.rowid
-                JOIN threads t ON t.thread_id = m.thread_id
-                WHERE t.provider = ?1 AND messages_fts MATCH ?2
-                ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, m.ordinal ASC
-                LIMIT ?3
-                "#,
-            )?;
-            let rows = stmt.query_map(params![provider, query_expr, limit_i64], map_search_hit)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            let mut stmt = self.conn.prepare(
-                r#"
-                SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
-                       t.title, t.updated_at
-                FROM messages_fts f
-                JOIN messages m ON m.id = f.rowid
-                JOIN threads t ON t.thread_id = m.thread_id
-                WHERE messages_fts MATCH ?1
-                ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, m.ordinal ASC
-                LIMIT ?2
-                "#,
-            )?;
-            let rows = stmt.query_map(params![query_expr, limit_i64], map_search_hit)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
-        Ok(MessageSearchReport {
+        let mut report = MessageSearchReport {
             query: query.to_string(),
-            count: hits.len(),
-            hits,
-        })
+            count: 0,
+            more_hits: 0,
+            hint: None,
+            hits: Vec::new(),
+        };
+        let Some(query_expr) = build_match_query(&terms) else {
+            return Ok(report);
+        };
+
+        // One snapshot, so a concurrent sync cannot make the hits and their count disagree.
+        let snapshot = self.conn.unchecked_transaction()?;
+        const MATCHING: &str = "FROM messages_fts f
+            JOIN messages m ON m.id = f.rowid
+            JOIN threads t ON t.thread_id = m.thread_id
+            WHERE messages_fts MATCH ?1 AND (?2 IS NULL OR t.provider = ?2)";
+        let mut stmt = snapshot.prepare(&format!(
+            "SELECT m.message_id, m.thread_id, m.ordinal, m.role, m.timestamp, m.text, m.preview,
+                    t.title, t.updated_at, m.id
+             {MATCHING}
+             ORDER BY COALESCE(t.updated_at, t.session_timestamp) DESC, m.ordinal ASC
+             LIMIT ?3"
+        ))?;
+        let mut highlight = snapshot.prepare(
+            "SELECT highlight(messages_fts, 0, ?1, ?1), highlight(messages_fts, 1, ?1, ?1)
+             FROM messages_fts WHERE rowid = ?2 AND messages_fts MATCH ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                query_expr,
+                provider_filter,
+                clamp_limit(limit.unwrap_or(usize::MAX))
+            ],
+            |row| Ok((row.get(9)?, map_search_hit(row)?)),
+        )?;
+        for row in rows {
+            let (rowid, mut hit): (i64, _) = row?;
+            if limit.is_some() {
+                shorten_hit(&mut highlight, rowid, &terms, &mut hit)?;
+            }
+            report.hits.push(hit);
+        }
+        report.count = report.hits.len();
+        report.more_hits = count_more(
+            &snapshot,
+            MATCHING,
+            Some(&query_expr),
+            provider_filter,
+            report.count,
+            limit,
+        )?;
+        report.hint = search_hint(&report);
+        Ok(report)
     }
 
     pub fn message_context(
@@ -772,12 +763,95 @@ fn map_thread_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
     })
 }
 
+/// Counts the rows of `matching` beyond the `shown` ones. Its parameters are the query and
+/// the provider.
+fn count_more(
+    conn: &Connection,
+    matching: &str,
+    query: Option<&str>,
+    provider_filter: Option<&str>,
+    shown: usize,
+    limit: Option<usize>,
+) -> Result<usize> {
+    if limit != Some(shown) {
+        return Ok(0);
+    }
+    let total: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) {matching}"),
+        params![query, provider_filter],
+        |row| row.get(0),
+    )?;
+    Ok(total as usize - shown)
+}
+
+/// Says how many results were left out and which options show them.
+fn more_hint(more: usize, [one, many]: [&str; 2], advice: &str) -> Option<String> {
+    let noun = if more == 1 { one } else { many };
+    (more > 0).then(|| format!("{more} more {noun}. {advice}"))
+}
+
+/// Names the option that shows whatever the report left out.
+fn search_hint(report: &MessageSearchReport) -> Option<String> {
+    let shortened = report
+        .hits
+        .iter()
+        .any(|hit| hit.thread_title_truncated || hit.snippet_truncated);
+    more_hint(
+        report.more_hits,
+        ["hit", "hits"],
+        "Add words to narrow the search, raise --limit, or use --all for full text.",
+    )
+    .or_else(|| {
+        shortened
+            .then(|| "Text marked with … is shortened. Use --all for the full text.".to_string())
+    })
+}
+
+/// Replaces the title and snippet with excerpts around the search terms.
+fn shorten_hit(
+    highlight: &mut Statement<'_>,
+    rowid: i64,
+    terms: &[String],
+    hit: &mut MessageSearchHit,
+) -> Result<()> {
+    // FTS5 finds the matches, so folding and word splitting are the same as in the search.
+    let mut marker = "<hit>".to_string();
+    while hit.thread_title.contains(&marker) || hit.snippet.contains(&marker) {
+        marker.push('>');
+    }
+    let (mut in_title, mut in_text) = (Vec::new(), Vec::new());
+    for (term, expression) in terms.iter().enumerate() {
+        let (title, text): (String, String) = highlight
+            .query_row(params![marker, rowid, expression], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        for (marked, matches) in [(title, &mut in_title), (text, &mut in_text)] {
+            let mut offset = 0;
+            for (i, part) in marked.split(&marker).enumerate() {
+                let end = offset + part.chars().count();
+                if i % 2 == 1 {
+                    matches.push(Match {
+                        term,
+                        chars: offset..end,
+                    });
+                }
+                offset = end;
+            }
+        }
+    }
+    (hit.thread_title, hit.thread_title_truncated) = excerpt(&hit.thread_title, in_title);
+    (hit.snippet, hit.snippet_truncated) = excerpt(&hit.snippet, in_text);
+    Ok(())
+}
+
 fn map_search_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSearchHit> {
     let message = map_normalized_message(row)?;
     Ok(MessageSearchHit {
         snippet: message.text.clone(),
+        snippet_truncated: false,
         message,
         thread_title: row.get(7)?,
+        thread_title_truncated: false,
         thread_updated_at: row.get(8)?,
     })
 }
@@ -814,29 +888,6 @@ mod tests {
             Some("\"say\" AND \"\"\"hi\"\"\" AND \"now\"".to_string())
         );
         assert_eq!(build_match_query(&query_terms("   ---  🚀")), None);
-    }
-
-    fn search_snippet(text: &str, query: &str) -> String {
-        let index = ThreadIndex::open(Path::new(":memory:")).unwrap();
-        let mut thread = parsed_thread("codex", "demo", "demo.jsonl");
-        thread.messages[0].text = text.to_string();
-        thread.messages[0].preview = crate::session::preview_text(text);
-        index.upsert_thread(&thread, 10, 1).unwrap();
-        let mut report = index.search_messages(None, query, 1).unwrap();
-        report.hits.pop().unwrap().snippet
-    }
-
-    #[test]
-    fn search_snippet_preserves_full_text_and_whitespace() {
-        let padding = "界".repeat(300);
-        let text = format!("{padding} résumé\n\tnarwhal {padding}");
-        assert_eq!(search_snippet(&text, "resume narwhal"), text);
-    }
-
-    #[test]
-    fn search_snippet_returns_body_when_match_is_only_in_title() {
-        let snippet = search_snippet("unrelated body text", "title");
-        assert_eq!(snippet, "unrelated body text");
     }
 
     #[test]
@@ -877,7 +928,7 @@ mod tests {
                 .upsert_thread(&parsed_thread("codex", id, &format!("/{id}.jsonl")), 10, 1)
                 .unwrap();
         }
-        let report = index.resolve_threads(None, "title", 1).unwrap();
+        let report = index.resolve_threads(None, "title", Some(1)).unwrap();
         assert_eq!(report.matches.len(), 1);
         assert!(!report.resolved, "a truncated list resolved");
         assert_eq!(report.resolved_thread_id, None);
@@ -892,11 +943,11 @@ mod tests {
                 [],
             )
             .unwrap();
-        let report = index.resolve_threads(None, "uniq", 0).unwrap();
+        let report = index.resolve_threads(None, "uniq", Some(0)).unwrap();
         assert!(report.resolved);
         assert_eq!(report.matches.len(), 1, "a resolved report hid its thread");
 
-        let report = index.resolve_threads(None, "title", 5).unwrap();
+        let report = index.resolve_threads(None, "title", Some(5)).unwrap();
         assert_eq!((report.matches.len(), report.resolved), (2, false));
         assert_eq!(report.resolved_thread_id, None);
     }

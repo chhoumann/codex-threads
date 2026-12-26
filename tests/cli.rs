@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::BufRead;
 use std::path::Path;
 use std::process::Command;
 
@@ -367,7 +368,7 @@ fn search_returns_match_snippet_for_huge_messages_and_skips_corrupted_lines() {
         snippet.contains("needle_token_xyz"),
         "expected snippet to include match, got: {snippet}"
     );
-    assert!(snippet == huge_text.trim(), "search clipped the message");
+    assert!(snippet.len() < 300, "snippet too long: {}", snippet.len());
 
     // A torn line is reported by line number and the rest of the archive still indexes.
     let line4 = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"after the tear"}]}}"#;
@@ -508,17 +509,13 @@ fn check_search_snippet(query: &str, expected: &str) {
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert!(
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .trim_end()
-            .ends_with(snippet)
-    );
+    let first_line = output.stdout.lines().next().unwrap().unwrap();
+    assert!(first_line.ends_with(snippet), "{first_line}");
 }
 
 #[test]
 fn search_shows_distinctive_terms_in_json_and_text() {
-    check_search_snippet("common narwhal", "common\n\tnarwhal");
+    check_search_snippet("common narwhal", "common narwhal");
 }
 
 #[test]
@@ -1342,13 +1339,13 @@ fn extreme_limits_and_context_windows_are_clamped() {
 }
 
 #[test]
-fn result_limits_and_context_windows_are_opt_in() {
+fn reading_one_thread_returns_all_of_it_by_default() {
     let home = tempdir().unwrap();
     let home = home.path();
     let dir = home.join(".codex/sessions");
     fs::create_dir_all(&dir).unwrap();
     let message = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"shared"}]}}"#;
-    for i in 0..21 {
+    for i in 0..2 {
         let meta = serde_json::json!({"type":"session_meta","payload":{"id":format!("thread{i}")}});
         let count = if i == 0 { 51 } else { 1 };
         fs::write(
@@ -1358,20 +1355,9 @@ fn result_limits_and_context_windows_are_opt_in() {
         .unwrap();
     }
     cli(home, &["sync"], 0);
-    for (flags, threads, messages, events) in
-        [(&[][..], 21, 71, 52), (&["--limit", "2"][..], 2, 2, 2)]
-    {
-        let run = |args: &[&str]| cli(home, &[args, flags].concat(), 0);
-        assert_eq!(run(&["threads", "list"]).as_array().unwrap().len(), threads);
-        assert_eq!(
-            run(&["threads", "resolve", "shared"])["matches"]
-                .as_array()
-                .unwrap()
-                .len(),
-            threads
-        );
-        assert_eq!(run(&["messages", "search", "shared"])["count"], messages);
-        assert_eq!(run(&["events", "read", "thread0"])["count"], events);
+    for (flags, events) in [(&[][..], 52), (&["--limit", "2"][..], 2)] {
+        let args = [&["events", "read", "thread0"][..], flags].concat();
+        assert_eq!(cli(home, &args, 0)["count"], events);
     }
     for (flags, before, after) in [
         (&[][..], 25, 25),
@@ -1431,4 +1417,438 @@ fn sync_waits_for_a_writer_beyond_five_seconds() {
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
+}
+
+/// Indexes one Claude session per entry of `sessions`, each a list of message texts.
+fn claude_home(sessions: &[&[&str]]) -> TempDir {
+    let home = tempdir().unwrap();
+    let dir = home.path().join(".claude/projects/project");
+    fs::create_dir_all(&dir).unwrap();
+    for (n, texts) in sessions.iter().enumerate() {
+        let lines = texts.iter().map(|text| {
+            serde_json::json!({"type":"user","message":{"role":"user","content":text}}).to_string()
+                + "\n"
+        });
+        fs::write(dir.join(format!("s{n}.jsonl")), lines.collect::<String>()).unwrap();
+    }
+    cli(home.path(), &["sync"], 0);
+    home
+}
+
+/// Runs a command without parsing it and returns its stdout and stderr.
+fn output(home: &Path, args: &[&str]) -> (String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_codex-threads"))
+        .env("HOME", home)
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_HOME")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+fn search_text(home: &Path, args: &[&str]) -> (String, String) {
+    output(home, &[&["messages", "search"], args].concat())
+}
+
+#[test]
+fn search_shows_twenty_hits_and_counts_the_rest() {
+    for (total, flags, count, more) in [
+        (21, &[][..], 20, 1),
+        (20, &[], 20, 0),
+        (0, &[], 0, 0),
+        (50, &[], 20, 30),
+        (50, &["--limit", "5"], 5, 45),
+        (50, &["--limit", "0"], 0, 50),
+        (50, &["--limit", "49"], 49, 1),
+        (50, &["--limit", "50"], 50, 0),
+        (50, &["--limit", "60"], 50, 0),
+        (50, &["--all"], 50, 0),
+    ] {
+        let mut texts = vec!["unrelated"];
+        texts.resize(total + 1, "a needle here");
+        let home = claude_home(&[&texts]);
+        let args = [&["needle"][..], flags].concat();
+        let case = format!("{total} hits with {flags:?}");
+
+        let report = cli(
+            home.path(),
+            &[&["messages", "search"], &args[..]].concat(),
+            0,
+        );
+        assert_eq!(report["count"], count, "count for {case}");
+        assert_eq!(report["hits"].as_array().unwrap().len(), count, "{case}");
+        assert_eq!(report["more_hits"], more, "more_hits for {case}");
+        let hint = report["hint"].as_str();
+        assert_eq!(hint.is_some(), more > 0, "{case}: {hint:?}");
+
+        let (text, notice) = search_text(home.path(), &args);
+        if total == 0 {
+            assert!(text.starts_with("No messages matched"), "{case}: {text}");
+        } else {
+            // Scripts count and split these lines, so nothing else may be on stdout.
+            assert_eq!(text.lines().count(), count, "stdout lines for {case}");
+            assert!(text.lines().all(|line| line.contains("[user]")), "{text}");
+        }
+        assert_eq!(notice.trim_end(), hint.unwrap_or_default(), "{case}");
+        if let Some(hint) = hint {
+            assert!(hint.contains(&format!("{more} more hit")), "{case}: {hint}");
+            let options = ["Add words", "--limit", "--all"].map(|option| hint.find(option));
+            assert!(options[0].is_some(), "no advice to narrow: {hint}");
+            assert!(options.is_sorted(), "largest output offered first: {hint}");
+            assert!(!hint.contains('\n') && hint.len() <= 100, "{hint}");
+        }
+    }
+}
+
+#[test]
+fn search_counts_only_the_selected_source() {
+    let home = indexed_home();
+    let home = home.path();
+    let path = home.join(CLAUDE);
+    let line = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!("{}\n", line.replace("indigo", "cobalt")).repeat(3),
+    )
+    .unwrap();
+    cli(home, &["sync"], 0);
+    let more = |source| {
+        let args = [
+            "--source", source, "messages", "search", "cobalt", "--limit", "1",
+        ];
+        cli(home, &args, 0)["more_hits"].clone()
+    };
+    assert_eq!(
+        (more("all"), more("claude"), more("codex")),
+        (3.into(), 2.into(), 0.into())
+    );
+}
+
+#[test]
+fn search_excerpts_keep_the_match_and_say_when_they_are_shortened() {
+    let padding = "filler ".repeat(10_000);
+    let cjk = "界".repeat(1000);
+    // Three characters per letter, so neither end of the excerpt falls between letters.
+    let marks = "e\u{323}\u{301}".repeat(1000);
+    let token = "x".repeat(400);
+    for (text, query, expected, shortened) in [
+        (
+            &*format!("start\n{padding}late needle"),
+            "needle",
+            "late needle",
+            true,
+        ),
+        ("short\n\ttext needle", "needle", "short text needle", false),
+        (
+            &*format!("start\n{padding}re\u{301}sume\u{301} {padding}"),
+            "r\u{e9}sum\u{e9}",
+            "re\u{301}sume\u{301}",
+            true,
+        ),
+        (
+            &*format!("start\n{padding}r\u{e9}sum\u{e9} {padding}"),
+            "re\u{301}sume\u{301}",
+            "r\u{e9}sum\u{e9}",
+            true,
+        ),
+        (
+            &*format!("start\n{cjk} needle {cjk}"),
+            "needle",
+            "界界界 needle 界界界",
+            true,
+        ),
+        (
+            &*format!("start\n{marks} needle {marks}"),
+            "needle",
+            "e\u{323}\u{301} needle e\u{323}\u{301}",
+            true,
+        ),
+        (
+            &*format!("start\n{padding}{token} {padding}"),
+            &token,
+            &token[..160],
+            true,
+        ),
+        // Far apart, the rarer word says more about the hit.
+        (
+            &*format!("opening opening {padding}cat {padding}"),
+            "opening cat",
+            "cat",
+            true,
+        ),
+        // Equally rare, the longer word is the more specific one.
+        (
+            &*format!("the {padding}narwhal {padding}"),
+            "the narwhal",
+            "narwhal",
+            true,
+        ),
+        // A match that fills the excerpt must not hide the other word.
+        (
+            &*format!("{}needle", "0.0 ".repeat(20_000)),
+            "0.0 needle",
+            "0.0 0.0 needle",
+            true,
+        ),
+        (
+            &*format!("foo{}bar needle", "=".repeat(500)),
+            "foo.bar needle",
+            "==bar needle",
+            true,
+        ),
+        // Little room is left beside the match, and still no word is cut in half.
+        (
+            &*format!("{padding}alpha {}omega tail {padding}", "mid ".repeat(36)),
+            "alpha omega",
+            "mid omega…",
+            true,
+        ),
+        // The excerpt shows as many of the search words as it can.
+        (
+            &*format!("alpha {padding}beta {padding}alpha the beta"),
+            "beta alpha",
+            "alpha the beta",
+            true,
+        ),
+        (
+            &*format!("snake {padding}snake_case {padding}snake"),
+            "snake snake_case",
+            "snake_case",
+            true,
+        ),
+    ] {
+        let home = claude_home(&[&[text]]);
+        let report = cli(home.path(), &["messages", "search", query], 0);
+        assert_eq!(report["count"], 1, "{expected}");
+        let hit = &report["hits"][0];
+        let snippet = hit["snippet"].as_str().unwrap();
+        assert!(snippet.contains(expected), "no {expected} in: {snippet}");
+        // 160, an ellipsis at each end, and the rest of a letter at each end.
+        let length = snippet.chars().count();
+        assert!(length <= 166, "{length} characters: {snippet}");
+        assert_eq!(hit["snippet_truncated"], shortened, "{snippet}");
+        assert_eq!(snippet.contains('…'), shortened, "{snippet}");
+        assert_eq!(report["hint"].is_string(), shortened, "{snippet}");
+        let split = ["…\u{323}", "…\u{301}", "e…", "\u{323}…"];
+        let split = split.iter().any(|part| snippet.contains(part));
+        assert!(!split, "cut inside a letter: {snippet}");
+        assert_eq!(
+            hit["message"]["text"],
+            text.trim(),
+            "message.text is always complete"
+        );
+
+        let (output, notice) = search_text(home.path(), &[query]);
+        assert!(output.trim_end().ends_with(snippet), "{output}");
+        assert_eq!(notice.contains("--all"), shortened, "{notice}");
+
+        let full = cli(home.path(), &["messages", "search", query, "--all"], 0);
+        assert_eq!(
+            full["hits"][0]["snippet"],
+            text.trim(),
+            "--all shortened a message"
+        );
+        assert_eq!(full["hits"][0]["snippet_truncated"], false);
+        assert_eq!(full["hint"], Value::Null);
+    }
+}
+
+#[test]
+fn search_excerpts_stay_short_when_the_match_is_long() {
+    // FTS5 reports overlapping matches as one, and a phrase match spans any separators.
+    let separated = format!("foo{}bar", "=".repeat(100_000));
+    for (text, query) in [
+        (&*"0.0 ".repeat(20_000), "0.0"),
+        (&*"ha-".repeat(20_000), "ha-ha"),
+        (&*separated, "foo.bar"),
+    ] {
+        let home = claude_home(&[&[text]]);
+        let report = cli(home.path(), &["messages", "search", query], 0);
+        let hit = &report["hits"][0];
+        for field in ["snippet", "thread_title"] {
+            let shown = hit[field].as_str().unwrap();
+            let length = shown.chars().count();
+            assert!(length <= 162, "{field} for {query}: {length} characters");
+            assert!(shown.starts_with(&text[..100]), "{field}: {shown}");
+            assert_eq!(hit[format!("{field}_truncated")], true, "{field}");
+        }
+    }
+}
+
+#[test]
+fn search_reports_an_excerpt_as_shortened_only_if_text_is_missing() {
+    // One character over the width, but the last one is an accent that has to stay.
+    let text = format!("needle {}\u{301}", "a".repeat(153));
+    let home = claude_home(&[&[&text]]);
+    let report = cli(home.path(), &["messages", "search", "needle"], 0);
+    let hit = &report["hits"][0];
+    assert_eq!(hit["snippet"], text);
+    assert_eq!(hit["snippet_truncated"], false, "nothing was left out");
+    assert_eq!(hit["thread_title_truncated"], false, "nothing was left out");
+    assert_eq!(report["hint"], Value::Null);
+}
+
+#[test]
+fn search_shortens_long_titles_around_a_match() {
+    let title = format!("{}needle {}", "word ".repeat(1000), "word ".repeat(1000));
+    let title = title.trim();
+    let home = claude_home(&[&[title, "reply"]]);
+    let report = cli(home.path(), &["messages", "search", "needle"], 0);
+    assert_eq!(report["count"], 2);
+    let reply = &report["hits"][1];
+    let shown = reply["thread_title"].as_str().unwrap();
+    assert!(shown.contains("needle") && shown.len() < 200, "{shown}");
+    assert_eq!(reply["snippet"], "reply");
+    assert_eq!(reply["snippet_truncated"], false);
+    assert_eq!(reply["thread_title_truncated"], true);
+
+    let full = cli(home.path(), &["messages", "search", "needle", "--all"], 0);
+    assert_eq!(full["hits"][1]["thread_title"], title);
+    assert_eq!(full["hits"][1]["thread_title_truncated"], false);
+}
+
+#[test]
+fn search_rejects_all_together_with_a_limit() {
+    let home = indexed_home();
+    let error = cli(
+        home.path(),
+        &["messages", "search", "cobalt", "--all", "--limit", "5"],
+        2,
+    );
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("cannot be used with"), "{message}");
+}
+
+#[test]
+fn thread_commands_limit_by_default_and_count_the_rest() {
+    let list = &["threads", "list"][..];
+    let by_title = &["threads", "resolve", "Shared topic"][..];
+    let by_words = &["threads", "resolve", "reply common"][..];
+    // The total, the flags, and how many threads each command shows of it.
+    for (total, flags, listed, matched) in [
+        (21, &[][..], 20, 10),
+        (0, &[], 0, 0),
+        (1, &[], 1, 1),
+        (10, &[], 10, 10),
+        (11, &[], 11, 10),
+        (20, &[], 20, 10),
+        (21, &["--limit", "0"], 0, 0),
+        (21, &["--limit", "5"], 5, 5),
+        (21, &["--limit", "21"], 21, 21),
+        (21, &["--limit", "50"], 21, 21),
+        (21, &["--all"], 21, 21),
+    ] {
+        let titles = (0..total).map(|n| format!("Shared topic {n}"));
+        let texts = titles.collect::<Vec<_>>();
+        let messages = texts.iter().map(|title| [title, "a common reply"]);
+        let sessions = messages.collect::<Vec<_>>();
+        let sessions = sessions.iter().map(|session| &session[..]);
+        let home = claude_home(&sessions.collect::<Vec<_>>());
+
+        for (command, shown) in [(list, listed), (by_title, matched), (by_words, matched)] {
+            let more = total - shown;
+            let args = [command, flags].concat();
+            let case = format!("{args:?} with {total} threads");
+            let (text, notice) = output(home.path(), &args);
+            if total == 0 {
+                assert_eq!(text.lines().count(), 1, "{case}: {text}");
+                assert!(text.starts_with("No "), "{case}: {text}");
+            } else {
+                // Scripts count and split these lines, so nothing else may be on stdout.
+                assert_eq!(text.lines().count(), shown, "stdout lines for {case}");
+                assert!(text.lines().all(|line| line.starts_with("claude:s")));
+            }
+            assert_eq!(notice.lines().count(), usize::from(more > 0), "{case}");
+
+            let (json, json_notice) = output(home.path(), &[&["--json"], &args[..]].concat());
+            let report = serde_json::from_str::<Value>(&json).unwrap();
+            let hint = if command == list {
+                // v0.2.0 printed a bare array, so what it leaves out is reported on stderr.
+                assert_eq!(report.as_array().unwrap().len(), shown, "{case}");
+                let left_out = serde_json::from_str::<Value>(&json_notice).unwrap_or_default();
+                assert_eq!(left_out["more_threads"].as_u64().unwrap_or(0), more as u64);
+                assert_eq!(json_notice.lines().count(), notice.lines().count());
+                left_out["hint"].clone()
+            } else {
+                assert_eq!(report["matches"].as_array().unwrap().len(), shown, "{case}");
+                assert_eq!(report["more_matches"], more, "{case}");
+                assert_eq!(report["resolved"], total == 1, "{case}");
+                assert_eq!(report["resolved_thread_id"].is_string(), total == 1);
+                assert_eq!(json_notice, "", "{case}");
+                report["hint"].clone()
+            };
+            assert_eq!(
+                hint.as_str().unwrap_or_default(),
+                notice.trim_end(),
+                "{case}"
+            );
+            if more > 0 {
+                assert!(notice.starts_with(&format!("{more} more ")), "{notice}");
+                assert!(notice.contains("--limit") && notice.contains("--all"));
+            }
+        }
+    }
+}
+
+#[test]
+fn thread_commands_count_only_the_selected_source() {
+    let home = claude_home(&[&["shared"], &["shared"], &["shared"]]);
+    let home = home.path();
+    write_rollout(home, ".codex/sessions/m", ROLLOUT_ID, "jsonl", "shared");
+    cli(home, &["sync"], 0);
+    for (source, more) in [("all", 3), ("claude", 2), ("codex", 0)] {
+        for command in [&["list"][..], &["resolve", "shared"]] {
+            let args = [&["--source", source, "threads"], command, &["--limit", "1"]].concat();
+            let (_, notice) = output(home, &args);
+            let expected = (more > 0).then(|| format!("{more} more "));
+            assert!(
+                notice.starts_with(&expected.unwrap_or_default()),
+                "{args:?}: {notice}"
+            );
+            assert_eq!(notice.is_empty(), more == 0, "{args:?}: {notice}");
+        }
+    }
+}
+
+#[test]
+fn a_unique_thread_resolves_whatever_the_limit() {
+    let home = claude_home(&[&["cobalt one"], &["cobalt two"]]);
+    for (query, limit, shown, more) in [
+        ("cobalt", "1", 1, 1),
+        ("cobalt", "0", 0, 2),
+        ("two", "1", 1, 0),
+        ("two", "0", 1, 0),
+        ("claude:s0", "0", 1, 0),
+    ] {
+        let args = ["threads", "resolve", query, "--limit", limit];
+        let report = cli(home.path(), &args, 0);
+        assert_eq!(
+            report["matches"].as_array().unwrap().len(),
+            shown,
+            "{args:?}"
+        );
+        assert_eq!(report["more_matches"], more, "{args:?}");
+        assert_eq!(report["resolved"], more == 0, "{args:?}");
+        assert_eq!(
+            report["resolved_thread_id"].is_string(),
+            more == 0,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn thread_commands_reject_all_together_with_a_limit() {
+    let home = indexed_home();
+    for command in [&["threads", "list"][..], &["threads", "resolve", "cobalt"]] {
+        let args = [command, &["--all", "--limit", "5"]].concat();
+        let error = cli(home.path(), &args, 2);
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains("cannot be used with"), "{message}");
+    }
 }

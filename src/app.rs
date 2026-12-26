@@ -66,11 +66,19 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
         Command::Threads(command) => match &command.command {
             ThreadsSubcommand::List(args) => {
                 let index = open_index(&paths)?;
-                let threads = index.list_threads(
+                let report = index.list_threads(
                     paths.source.provider_filter(),
-                    args.limit.unwrap_or(usize::MAX),
+                    (!args.all).then_some(args.limit),
                 )?;
-                print_output(&cli, &threads, Some(render_threads_list(&threads)))
+                let none = "No indexed threads found.".to_string();
+                let text = render_threads(&report.threads, report.more_threads, none);
+                print_output(&cli, &report.threads, text)?;
+                if cli.json && report.more_threads > 0 {
+                    let notice = serde_json::to_string(&report).map_err(anyhow::Error::from)?;
+                    eprintln!("{notice}");
+                }
+                print_notice(&cli, report.hint.as_deref());
+                Ok(())
             }
             ThreadsSubcommand::Resolve(args) => {
                 let index = open_index(&paths)?;
@@ -78,9 +86,13 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
                     &index,
                     paths.source,
                     &args.query,
-                    args.limit.unwrap_or(usize::MAX),
+                    (!args.all).then_some(args.limit),
                 )?;
-                print_output(&cli, &report, Some(render_resolve(&report)))
+                let none = format!("No threads matched: {}", report.query);
+                let text = render_threads(&report.matches, report.more_matches, none);
+                print_output(&cli, &report, text)?;
+                print_notice(&cli, report.hint.as_deref());
+                Ok(())
             }
             ThreadsSubcommand::Read(args) => {
                 let report = read_thread_report(&paths, &args.thread_id)?;
@@ -93,9 +105,11 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
                 let report = index.search_messages(
                     paths.source.provider_filter(),
                     &args.query,
-                    args.limit.unwrap_or(usize::MAX),
+                    (!args.all).then_some(args.limit),
                 )?;
-                print_output(&cli, &report, Some(render_search(&report)))
+                print_output(&cli, &report, render_search(&report))?;
+                print_notice(&cli, report.hint.as_deref());
+                Ok(())
             }
             MessagesSubcommand::Context(args) => {
                 let index = open_index(&paths)?;
@@ -337,7 +351,7 @@ fn resolve_thread_report(
     index: &ThreadIndex,
     source: SourceSelection,
     query: &str,
-    limit: usize,
+    limit: Option<usize>,
 ) -> Result<ResolveReport> {
     for candidate in thread_id_candidates(source, query.trim()) {
         if let Some(summary) = index.get_thread(source.provider_filter(), &candidate)? {
@@ -345,6 +359,8 @@ fn resolve_thread_report(
                 query: query.to_string(),
                 resolved: true,
                 resolved_thread_id: Some(summary.thread_id.clone()),
+                more_matches: 0,
+                hint: None,
                 matches: vec![summary],
             });
         }
@@ -573,6 +589,14 @@ fn print_output<T: Serialize>(cli: &Cli, value: &T, text: Option<String>) -> Res
     Ok(())
 }
 
+/// Says in text mode what was left out. Stdout is for results, which scripts count and
+/// split by line.
+fn print_notice(cli: &Cli, hint: Option<&str>) {
+    if let Some(hint) = hint.filter(|_| !cli.json) {
+        eprintln!("{hint}");
+    }
+}
+
 pub fn print_error(json: bool, error: CliError) {
     if json {
         let payload = serde_json::json!({
@@ -625,43 +649,25 @@ fn render_sync(report: &SyncReport) -> String {
     text
 }
 
-fn render_threads_list(threads: &[crate::model::ThreadSummary]) -> String {
-    if threads.is_empty() {
-        return "No indexed threads found.".to_string();
+/// One line per result, or `none` if there are none. Nothing if `--limit 0` hid them all.
+fn render_rows(rows: Vec<String>, more: usize, none: String) -> Option<String> {
+    if rows.is_empty() {
+        return (more == 0).then_some(none);
     }
-    threads
-        .iter()
-        .map(|thread| {
-            format!(
-                "{}  {}  {}  {}",
-                thread.thread_id,
-                thread.provider,
-                thread.updated_at.as_deref().unwrap_or("unknown"),
-                thread.title
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    Some(rows.join("\n"))
 }
 
-fn render_resolve(report: &ResolveReport) -> String {
-    if report.matches.is_empty() {
-        return format!("No threads matched: {}", report.query);
-    }
-    report
-        .matches
-        .iter()
-        .map(|thread| {
-            format!(
-                "{}  {}  {}  {}",
-                thread.thread_id,
-                thread.provider,
-                thread.updated_at.as_deref().unwrap_or("unknown"),
-                thread.title
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+fn render_threads(threads: &[ThreadSummary], more: usize, none: String) -> Option<String> {
+    let rows = threads.iter().map(|thread| {
+        format!(
+            "{}  {}  {}  {}",
+            thread.thread_id,
+            thread.provider,
+            thread.updated_at.as_deref().unwrap_or("unknown"),
+            thread.title
+        )
+    });
+    render_rows(rows.collect(), more, none)
 }
 
 fn render_thread(report: &ThreadReadReport) -> String {
@@ -682,21 +688,15 @@ fn render_thread(report: &ThreadReadReport) -> String {
     lines.join("\n")
 }
 
-fn render_search(report: &MessageSearchReport) -> String {
-    if report.hits.is_empty() {
-        return format!("No messages matched: {}", report.query);
-    }
-    report
-        .hits
-        .iter()
-        .map(|hit| {
-            format!(
-                "{}  {}  [{}] {}",
-                hit.message.message_id, hit.thread_title, hit.message.role, hit.snippet
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+fn render_search(report: &MessageSearchReport) -> Option<String> {
+    let rows = report.hits.iter().map(|hit| {
+        format!(
+            "{}  {}  [{}] {}",
+            hit.message.message_id, hit.thread_title, hit.message.role, hit.snippet
+        )
+    });
+    let none = format!("No messages matched: {}", report.query);
+    render_rows(rows.collect(), report.more_hits, none)
 }
 
 fn render_context(report: &MessageContextReport) -> String {
