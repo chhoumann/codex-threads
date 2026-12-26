@@ -102,14 +102,18 @@ pub struct ThreadReadReport {
 pub struct MessageSearchHit {
     pub message: NormalizedMessage,
     pub thread_title: String,
+    pub thread_title_truncated: bool,
     pub thread_updated_at: Option<String>,
     pub snippet: String,
+    pub snippet_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MessageSearchReport {
     pub query: String,
     pub count: usize,
+    pub more_hits: usize,
+    pub hint: Option<String>,
     pub hits: Vec<MessageSearchHit>,
 }
 

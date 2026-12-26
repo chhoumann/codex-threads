@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::BufRead;
 use std::path::Path;
 use std::process::Command;
 
@@ -367,7 +368,7 @@ fn search_returns_match_snippet_for_huge_messages_and_skips_corrupted_lines() {
         snippet.contains("needle_token_xyz"),
         "expected snippet to include match, got: {snippet}"
     );
-    assert!(snippet == huge_text.trim(), "search clipped the message");
+    assert!(snippet.len() < 300, "snippet too long: {}", snippet.len());
 
     // A torn line is reported by line number and the rest of the archive still indexes.
     let line4 = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"after the tear"}]}}"#;
@@ -508,17 +509,13 @@ fn check_search_snippet(query: &str, expected: &str) {
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert!(
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .trim_end()
-            .ends_with(snippet)
-    );
+    let first_line = output.stdout.lines().next().unwrap().unwrap();
+    assert!(first_line.ends_with(snippet), "{first_line}");
 }
 
 #[test]
 fn search_shows_distinctive_terms_in_json_and_text() {
-    check_search_snippet("common narwhal", "common\n\tnarwhal");
+    check_search_snippet("common narwhal", "common narwhal");
 }
 
 #[test]
@@ -1358,9 +1355,7 @@ fn result_limits_and_context_windows_are_opt_in() {
         .unwrap();
     }
     cli(home, &["sync"], 0);
-    for (flags, threads, messages, events) in
-        [(&[][..], 21, 71, 52), (&["--limit", "2"][..], 2, 2, 2)]
-    {
+    for (flags, threads, events) in [(&[][..], 21, 52), (&["--limit", "2"][..], 2, 2)] {
         let run = |args: &[&str]| cli(home, &[args, flags].concat(), 0);
         assert_eq!(run(&["threads", "list"]).as_array().unwrap().len(), threads);
         assert_eq!(
@@ -1370,7 +1365,6 @@ fn result_limits_and_context_windows_are_opt_in() {
                 .len(),
             threads
         );
-        assert_eq!(run(&["messages", "search", "shared"])["count"], messages);
         assert_eq!(run(&["events", "read", "thread0"])["count"], events);
     }
     for (flags, before, after) in [
@@ -1431,4 +1425,244 @@ fn sync_waits_for_a_writer_beyond_five_seconds() {
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
+}
+
+/// Indexes one Claude session per entry of `sessions`, each a list of message texts.
+fn claude_home(sessions: &[&[&str]]) -> TempDir {
+    let home = tempdir().unwrap();
+    let dir = home.path().join(".claude/projects/project");
+    fs::create_dir_all(&dir).unwrap();
+    for (n, texts) in sessions.iter().enumerate() {
+        let lines = texts.iter().map(|text| {
+            serde_json::json!({"type":"user","message":{"role":"user","content":text}}).to_string()
+                + "\n"
+        });
+        fs::write(dir.join(format!("s{n}.jsonl")), lines.collect::<String>()).unwrap();
+    }
+    cli(home.path(), &["sync"], 0);
+    home
+}
+
+fn search_text(home: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_codex-threads"))
+        .env("HOME", home)
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_HOME")
+        .args(["messages", "search"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn search_shows_twenty_hits_and_counts_the_rest() {
+    for (total, flags, count, more) in [
+        (21, &[][..], 20, 1),
+        (20, &[], 20, 0),
+        (0, &[], 0, 0),
+        (50, &[], 20, 30),
+        (50, &["--limit", "5"], 5, 45),
+        (50, &["--limit", "0"], 0, 50),
+        (50, &["--limit", "49"], 49, 1),
+        (50, &["--limit", "50"], 50, 0),
+        (50, &["--limit", "60"], 50, 0),
+        (50, &["--all"], 50, 0),
+    ] {
+        let mut texts = vec!["unrelated"];
+        texts.resize(total + 1, "a needle here");
+        let home = claude_home(&[&texts]);
+        let args = [&["needle"][..], flags].concat();
+        let case = format!("{total} hits with {flags:?}");
+
+        let report = cli(
+            home.path(),
+            &[&["messages", "search"], &args[..]].concat(),
+            0,
+        );
+        assert_eq!(report["count"], count, "count for {case}");
+        assert_eq!(report["hits"].as_array().unwrap().len(), count, "{case}");
+        assert_eq!(report["more_hits"], more, "more_hits for {case}");
+        let hint = report["hint"].as_str();
+        assert_eq!(hint.is_some(), more > 0, "{case}: {hint:?}");
+
+        let text = search_text(home.path(), &args);
+        let listed = text.lines().filter(|line| line.contains("[user]")).count();
+        assert_eq!(listed, count, "{case}: {text}");
+        assert_eq!(text.contains("No messages matched"), total == 0, "{case}");
+        if let Some(hint) = hint {
+            assert!(hint.contains(&format!("{more} more hit")), "{case}: {hint}");
+            assert!(hint.contains("--all"), "{case}: {hint}");
+            assert!(text.trim_end().ends_with(hint), "{case}: {text}");
+        }
+    }
+}
+
+#[test]
+fn search_counts_only_the_selected_source() {
+    let home = indexed_home();
+    let home = home.path();
+    let path = home.join(CLAUDE);
+    let line = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!("{}\n", line.replace("indigo", "cobalt")).repeat(3),
+    )
+    .unwrap();
+    cli(home, &["sync"], 0);
+    let more = |source| {
+        let args = [
+            "--source", source, "messages", "search", "cobalt", "--limit", "1",
+        ];
+        cli(home, &args, 0)["more_hits"].clone()
+    };
+    assert_eq!(
+        (more("all"), more("claude"), more("codex")),
+        (3.into(), 2.into(), 0.into())
+    );
+}
+
+#[test]
+fn search_excerpts_keep_the_match_and_say_when_they_are_shortened() {
+    let padding = "filler ".repeat(10_000);
+    let cjk = "界".repeat(1000);
+    // Three characters per letter, so neither end of the excerpt falls between letters.
+    let marks = "e\u{323}\u{301}".repeat(1000);
+    let token = "x".repeat(400);
+    for (text, query, expected, shortened) in [
+        (
+            &*format!("start\n{padding}late needle"),
+            "needle",
+            "late needle",
+            true,
+        ),
+        ("short\n\ttext needle", "needle", "short text needle", false),
+        (
+            &*format!("start\n{padding}re\u{301}sume\u{301} {padding}"),
+            "r\u{e9}sum\u{e9}",
+            "re\u{301}sume\u{301}",
+            true,
+        ),
+        (
+            &*format!("start\n{padding}r\u{e9}sum\u{e9} {padding}"),
+            "re\u{301}sume\u{301}",
+            "r\u{e9}sum\u{e9}",
+            true,
+        ),
+        (
+            &*format!("start\n{cjk} needle {cjk}"),
+            "needle",
+            "界界界 needle 界界界",
+            true,
+        ),
+        (
+            &*format!("start\n{marks} needle {marks}"),
+            "needle",
+            "e\u{323}\u{301} needle e\u{323}\u{301}",
+            true,
+        ),
+        (
+            &*format!("start\n{padding}{token} {padding}"),
+            &token,
+            &token,
+            true,
+        ),
+        // Far apart, the rarer word says more about the hit.
+        (
+            &*format!("opening opening {padding}cat {padding}"),
+            "opening cat",
+            "cat",
+            true,
+        ),
+        // Little room is left beside the match, and still no word is cut in half.
+        (
+            &*format!("{padding}alpha {}omega tail {padding}", "mid ".repeat(36)),
+            "alpha omega",
+            "mid omega…",
+            true,
+        ),
+        // The excerpt shows as many of the search words as it can.
+        (
+            &*format!("alpha {padding}beta {padding}alpha the beta"),
+            "beta alpha",
+            "alpha the beta",
+            true,
+        ),
+        (
+            &*format!("snake {padding}snake_case {padding}snake"),
+            "snake snake_case",
+            "snake_case",
+            true,
+        ),
+    ] {
+        let home = claude_home(&[&[text]]);
+        let report = cli(home.path(), &["messages", "search", query], 0);
+        assert_eq!(report["count"], 1, "{expected}");
+        let hit = &report["hits"][0];
+        let snippet = hit["snippet"].as_str().unwrap();
+        assert!(snippet.contains(expected), "no {expected} in: {snippet}");
+        assert!(
+            snippet.chars().count() <= 170 + expected.len(),
+            "long excerpt: {snippet}"
+        );
+        assert_eq!(hit["snippet_truncated"], shortened, "{snippet}");
+        assert_eq!(snippet.contains('…'), shortened, "{snippet}");
+        assert_eq!(report["hint"].is_string(), shortened, "{snippet}");
+        let split = ["…\u{323}", "…\u{301}", "e…", "\u{323}…"];
+        let split = split.iter().any(|part| snippet.contains(part));
+        assert!(!split, "cut inside a letter: {snippet}");
+        assert_eq!(
+            hit["message"]["text"],
+            text.trim(),
+            "message.text is always complete"
+        );
+
+        let output = search_text(home.path(), &[query]);
+        assert!(
+            output.lines().next().unwrap().ends_with(snippet),
+            "{output}"
+        );
+        assert_eq!(output.contains("--all"), shortened, "{output}");
+
+        let full = cli(home.path(), &["messages", "search", query, "--all"], 0);
+        assert_eq!(
+            full["hits"][0]["snippet"],
+            text.trim(),
+            "--all shortened a message"
+        );
+        assert_eq!(full["hits"][0]["snippet_truncated"], false);
+        assert_eq!(full["hint"], Value::Null);
+    }
+}
+
+#[test]
+fn search_shortens_long_titles_around_a_match() {
+    let title = format!("{}needle {}", "word ".repeat(1000), "word ".repeat(1000));
+    let title = title.trim();
+    let home = claude_home(&[&[title, "reply"]]);
+    let report = cli(home.path(), &["messages", "search", "needle"], 0);
+    assert_eq!(report["count"], 2);
+    let reply = &report["hits"][1];
+    let shown = reply["thread_title"].as_str().unwrap();
+    assert!(shown.contains("needle") && shown.len() < 200, "{shown}");
+    assert_eq!(reply["snippet"], "reply");
+    assert_eq!(reply["snippet_truncated"], false);
+    assert_eq!(reply["thread_title_truncated"], true);
+
+    let full = cli(home.path(), &["messages", "search", "needle", "--all"], 0);
+    assert_eq!(full["hits"][1]["thread_title"], title);
+    assert_eq!(full["hits"][1]["thread_title_truncated"], false);
+}
+
+#[test]
+fn search_rejects_all_together_with_a_limit() {
+    let home = indexed_home();
+    let error = cli(
+        home.path(),
+        &["messages", "search", "cobalt", "--all", "--limit", "5"],
+        2,
+    );
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("cannot be used with"), "{message}");
 }

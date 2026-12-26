@@ -93,7 +93,7 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
                 let report = index.search_messages(
                     paths.source.provider_filter(),
                     &args.query,
-                    args.limit.unwrap_or(usize::MAX),
+                    (!args.all).then_some(args.limit),
                 )?;
                 print_output(&cli, &report, Some(render_search(&report)))
             }
@@ -683,10 +683,10 @@ fn render_thread(report: &ThreadReadReport) -> String {
 }
 
 fn render_search(report: &MessageSearchReport) -> String {
-    if report.hits.is_empty() {
+    if report.hits.is_empty() && report.more_hits == 0 {
         return format!("No messages matched: {}", report.query);
     }
-    report
+    let mut lines = report
         .hits
         .iter()
         .map(|hit| {
@@ -695,8 +695,14 @@ fn render_search(report: &MessageSearchReport) -> String {
                 hit.message.message_id, hit.thread_title, hit.message.role, hit.snippet
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect::<Vec<_>>();
+    if let Some(hint) = &report.hint {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push(hint.clone());
+    }
+    lines.join("\n")
 }
 
 fn render_context(report: &MessageContextReport) -> String {

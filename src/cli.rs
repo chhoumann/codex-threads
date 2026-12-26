@@ -166,8 +166,19 @@ pub struct SearchArgs {
     #[arg(help = "Search query terms")]
     pub query: String,
 
-    #[arg(long, help = "Maximum number of messages to return (default: all)")]
-    pub limit: Option<usize>,
+    #[arg(
+        long,
+        default_value_t = 20,
+        help = "Maximum number of hits to return, as short excerpts"
+    )]
+    pub limit: usize,
+
+    #[arg(
+        long,
+        conflicts_with = "limit",
+        help = "Return every hit with its full text"
+    )]
+    pub all: bool,
 }
 
 #[derive(Debug, Args)]

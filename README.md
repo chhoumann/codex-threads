@@ -71,11 +71,10 @@ Flags for every command:
 
 Flags for some commands:
 
-- Results are unlimited by default. Use `--limit <n>` to cap lists, candidates, or search hits, or to read only the latest N events or raw records.
+- `messages search` shows the first 20 hits as short excerpts around the match and says how many more there are. Change the number with `--limit <n>`, or use `--all` for every hit with its full text.
+- Other commands return everything by default. Use `--limit <n>` to cap lists or candidates, or to read only the latest N events or raw records.
 - `messages context` returns the full thread by default. Set `--before <n>` or `--after <n>` independently to limit that side of the anchor. Use zero to omit a side.
 - `sync --rebuild` reads every session again. Run it once to refresh inferred titles and previews clipped by older versions.
-
-Search snippets contain the full message text.
 
 ## Use it from an agent
 
@@ -83,8 +82,10 @@ Add this to your `AGENTS.md` or `CLAUDE.md`:
 
 ```markdown
 To find earlier Codex or Claude Code work, run `codex-threads sync`, then
-`codex-threads --json messages search "<words>"`. Read a thread with
-`codex-threads --json threads read <thread-id>`.
+`codex-threads messages search "<words>"`. If it reports more hits, add words or
+raise `--limit`. Read around a hit with
+`codex-threads messages context <message-id> --before 3 --after 3`, or read the
+whole thread with `codex-threads threads read <thread-id>`.
 ```
 
 With `--json`, stdout carries only JSON, so it pipes into `jq`:
@@ -96,6 +97,8 @@ $ codex-threads --json threads resolve "duplicate charges" |
 ```
 
 `resolved_thread_id` is set only when exactly one thread matches, even if `--limit` hides the others.
+
+`messages search` reports what it left out. `count` is the number of hits returned and `more_hits` the number that were not. On each hit, `snippet_truncated` and `thread_title_truncated` say whether that text was shortened, and `message.text` is always complete. `hint` names the options that show the rest, or is `null` when nothing was left out.
 
 Errors are JSON too, as `{"error": {"code": "...", "message": "..."}, "ok": false}`. Failed commands exit with status 1 and invalid arguments with status 2.
 
